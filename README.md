@@ -64,10 +64,13 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-socialite-providers/b
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-2 tests · 50 PHP fixtures (counted by `kit readme`)
+29 tests · 50 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
+## Related packages
+
+- [`laravel-rust-socialite-providers`](https://github.com/bowerbird-si/laravel-rust-socialite-providers): the Rust version of this package.
 <!-- /kit:related -->
 
 ## Contributing

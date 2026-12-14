@@ -1,0 +1,8 @@
+go test fuzz v1
+string("https://dev-123456.okta.com")
+string("default")
+string("contoso.onmicrosoft.com")
+string("prompt")
+string("select_account")
+string("state-1")
+string("state-1")

@@ -1,0 +1,6 @@
+go test fuzz v1
+[]byte("oauth_token=a&oauth_token=b&oauth_callback_confirmed=true")
+string("GET")
+string("https://api.twitter.com/1.1/account/verify_credentials.json?include_email=true&oauth_signature=evil")
+string("sec&ret")
+string("tok=sec")

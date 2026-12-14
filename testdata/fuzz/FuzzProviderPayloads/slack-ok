@@ -1,0 +1,4 @@
+go test fuzz v1
+string("slack")
+[]byte("{\"ok\":true,\"access_token\":\"bot\",\"authed_user\":{\"access_token\":\"user-tok\"}}")
+[]byte("{\"ok\":true,\"user\":{\"id\":\"U0G9QF9C6\",\"name\":\"Grace Hopper\"}}")

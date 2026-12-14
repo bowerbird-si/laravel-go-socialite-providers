@@ -1,0 +1,4 @@
+go test fuzz v1
+string("google")
+[]byte("{\"access_token\":\"tok\",\"expires_in\":3600}")
+[]byte("{\"sub\":\"110169484474386276334\",\"name\":\"Ada Lovelace\",\"email\":\"ada@example.test\",\"email_verified\":true}")
