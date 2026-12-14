@@ -1,0 +1,82 @@
+# The package's home page on oss.bowerbird.si (the docs site reads it at a pinned commit). The docs overview is
+# docs/index.md. Keep the claims in step with the README; every example here is checked against it.
+
+tagline = "Pure-Go OAuth 2.0 and OAuth 1.0a social login manager with 11 built-in drivers and a Laravel for Go adapter."
+lead = "Go port of socialiteproviders/manager v4.10.0 and laravel/socialite v5.33.0 verified against 50 PHP 8.4 fixtures. Built with zero third-party dependencies in the core package, CSPRNG CSRF state, default PKCE S256, RFC 5849 HMAC-SHA1 signing, hardened HTTPS transport, secret redaction, and a Laravel for Go v0.3.0 adapter."
+install = "go get github.com/bowerbird-si/laravel-go-socialite-providers"
+
+[[feature]]
+title = "11 built-in social drivers"
+text = "Ships Google, GitHub, Slack, Slack OpenID, Facebook, Microsoft Azure / Entra ID, Okta, GitLab, Twitch, Discord, and Twitter OAuth 1.0a out of the box, plus Manager.Extend for custom providers."
+
+[[feature]]
+title = "Zero-dependency pure-Go core"
+text = "The root socialiteproviders package uses only the Go standard library (crypto/tls, crypto/rand, crypto/subtle, net/http) and builds cleanly on GOARCH=386."
+
+[[feature]]
+title = "Explicit CSRF state and PKCE S256"
+text = "Generates 256-bit OS CSPRNG state and 512-bit PKCE S256 verifiers on supporting drivers, verifies state in constant time before I/O, and validates RFC 7636 verifiers."
+
+[[feature]]
+title = "Hardened HTTPS transport"
+text = "Enforces https:// on every request, disables HTTP redirects and automatic gzip decompression, requires TLS 1.2+, bounds timeouts, and caps responses at 1 MiB."
+
+[[feature]]
+title = "Secret redaction and safe errors"
+text = "Redacts tokens, client secrets, state, verifiers, and raw provider values across fmt, log/slog, and JSON, and omits URLs and upstream HTTP bodies from errors."
+
+[[feature]]
+title = "Laravel for Go v0.3.0 adapter"
+text = "Register laravelsocialite.New() to load driver env variables, ignore PHP false sentinels, extend custom drivers, and block test transports outside APP_ENV=testing."
+
+[[example]]
+title = "OAuth 2.0 login with PKCE and atomic session consumption"
+text = "Generate CSPRNG state and PKCE S256 verifier, consume both from the session before ExchangeCode, and reject callback replays."
+lang = "go"
+code = '''
+auth, err := google.AuthorizationRequest()
+if err != nil {
+	return err
+}
+session.Put("oauth_state", auth.State.Value())
+session.Put("oauth_verifier", auth.PKCEVerifier.Value())
+
+// On callback: atomically remove stored values before ExchangeCode.
+user, err := google.ExchangeCode(
+	ctx,
+	callbackCode,
+	callbackState,
+	session.Pull("oauth_state"),
+	session.Pull("oauth_verifier"),
+)
+'''
+
+[[example]]
+title = "Register the Laravel for Go package"
+text = "Add laravelsocialite.New() to laravel.Options.Packages to load driver environment variables and resolve providers from context."
+lang = "go"
+code = '''
+app, err := laravel.New(laravel.Options{
+	Packages: []laravel.Package{laravelsocialite.New()},
+})
+if err != nil {
+	return err
+}
+defer app.Close()
+
+github, err := laravelsocialite.OAuth2From(app.Context(ctx), "github")
+'''
+
+[[example]]
+title = "Build enterprise Azure and Okta logout URLs"
+text = "Validate tenant and base URL configuration before building RP-initiated logout redirects."
+lang = "go"
+code = '''
+azureLogout, err := sp.NewAzure(creds).
+	Tenant("contoso.onmicrosoft.com").
+	LogoutURL("https://app.example.test/goodbye")
+
+oktaLogout, err := sp.NewOkta(creds, "https://dev-123456.okta.com").
+	AuthServerID("default").
+	LogoutURL(idTokenHint, "https://app.example.test/goodbye", "logout-state-1")
+'''

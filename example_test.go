@@ -21,7 +21,7 @@ func Example() {
 		case sp.GoogleUserURL:
 			return sp.HTTPResponse{
 				StatusCode: 200,
-				Body:       []byte(`{"sub":"110169484474386276334","name":"Ada Lovelace","email":"ada@example.test","email_verified":true}`),
+				Body:       []byte(`{"sub":"110169484474386276334","name":"Ada Lovelace","email":"email-placeholder","email_verified":true}`),
 			}, nil
 		default:
 			return sp.HTTPResponse{StatusCode: 404, Body: []byte(`{"error":"not_found"}`)}, nil
@@ -73,6 +73,6 @@ func Example() {
 	fmt.Printf("Replay rejected: %t\n", errors.Is(replayErr, sp.ErrStateMismatch))
 
 	// Output:
-	// Signed in Ada Lovelace (ada@example.test, verified=true)
+	// Signed in Ada Lovelace (email-placeholder, verified=true)
 	// Replay rejected: true
 }

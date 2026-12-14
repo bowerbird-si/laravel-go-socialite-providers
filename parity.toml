@@ -17,140 +17,261 @@ source = "github.com/bowerbird-si/laravel-rust-socialite-providers@f8a8d545c9567
 path = "testdata/conformance"
 
 [parity]
-level = "partial"
+level = "full"
 verified = 2026-12-14
-
-# The ability rows come from the owner: `scripts/kit parity sync` adds them as planned rows. Set each
-# row's status and tests for this port; the ids stay the owner's.
 
 [[ability]]
 id = "manager-extend"
 upstream = "SocialiteWasCalled::extendSocialite / SocialiteManager::extend"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "drivers_and_security_test.go::TestManagerSupportsAllBuiltinsAndCustomExtend",
+  "laravelsocialite/adapter_test.go::TestServiceProviderRegistersManagerAndCustomExtensions",
+]
 
 [[ability]]
 id = "manager-config"
 upstream = "SocialiteProviders\\Manager\\Config and config/services.php driver loading"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "laravelsocialite/adapter_test.go::TestConfigLoadsEnvVariablesAndIgnoresFalseSentinels",
+  "laravelsocialite/adapter_test.go::TestTestTransportsAndInsecureHTTPRequireTestingEnv",
+]
 
 [[ability]]
 id = "oauth2-auth-and-scopes"
 upstream = "OAuth2\\AbstractProvider authorization URL, scopes, setScopes, and approved scopes"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceAuthURLs/github-extra-scopes-dedup",
+  "conformance_test.go::TestConformanceConfigAndHelpers/approved-scopes-space-string",
+  "conformance_test.go::TestConformanceConfigAndHelpers/oauth2-token-fields-custom-params",
+]
 
 [[ability]]
 id = "driver-google"
 upstream = "Laravel\\Socialite\\Two\\GoogleProvider (openid/profile/email, prompt=select_account, hd, refresh token preservation)"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceAuthURLs/google-default",
+  "conformance_test.go::TestConformanceAuthURLs/google-select-account-and-hd",
+  "conformance_test.go::TestConformanceAuthURLs/google-pkce-s256",
+  "conformance_test.go::TestConformanceUserMapping/google-standard",
+  "drivers_and_security_test.go::TestGoogleEndToEndWithPKCEAndRefreshPreserve",
+]
 
 [[ability]]
 id = "driver-github"
 upstream = "Laravel\\Socialite\\Two\\GithubProvider (user:email scope, /user/emails primary verified fallback)"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceAuthURLs/github-default",
+  "conformance_test.go::TestConformanceUserMapping/github-standard",
+  "drivers_and_security_test.go::TestGitHubFallsBackToPrimaryVerifiedEmail",
+  "drivers_and_security_test.go::TestGitHubEmailsFallbackFailureDoesNotFailLogin",
+  "hardening_test.go::TestEmailVerifiedReflectsOnlyExplicitProviderClaims",
+]
 
 [[ability]]
 id = "driver-slack"
 upstream = "Laravel\\Socialite\\Two\\SlackProvider (user_scope, authed_user unwrap, asBotUser) and SlackOpenIdProvider"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceAuthURLs/slack-default-user-scope",
+  "conformance_test.go::TestConformanceAuthURLs/slack-bot-user",
+  "conformance_test.go::TestConformanceAuthURLs/slack-openid-default",
+  "conformance_test.go::TestConformanceUserMapping/slack-standard",
+  "conformance_test.go::TestConformanceUserMapping/slack-openid-standard",
+  "drivers_and_security_test.go::TestSlackUnwrapsAuthedUserAndMapsIdentity",
+]
 
 [[ability]]
 id = "driver-facebook"
 upstream = "Laravel\\Socialite\\Two\\FacebookProvider (Graph API fields, appsecret_proof HMAC-SHA256, popup, reRequest)"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceAuthURLs/facebook-default",
+  "conformance_test.go::TestConformanceAuthURLs/facebook-popup-rerequest-version",
+  "conformance_test.go::TestConformanceUserMapping/facebook-standard",
+  "conformance_test.go::TestConformanceConfigAndHelpers/facebook-appsecret-proof",
+  "drivers_and_security_test.go::TestFacebookAppsecretProofAndExpiresFallback",
+]
 
 [[ability]]
 id = "driver-azure"
 upstream = "SocialiteProviders\\Azure\\Provider (configurable tenant, Graph /v1.0/me, logout URL)"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceAuthURLs/azure-default-common",
+  "conformance_test.go::TestConformanceAuthURLs/azure-custom-tenant",
+  "conformance_test.go::TestConformanceUserMapping/azure-standard",
+  "conformance_test.go::TestConformanceConfigAndHelpers/azure-logout-with-redirect",
+  "drivers_and_security_test.go::TestAzureOktaGitLabDiscordEndToEnd",
+]
 
 [[ability]]
 id = "driver-okta"
 upstream = "SocialiteProviders\\Okta\\Provider (configurable base_url, auth_server_id, logout URL, Basic Auth refresh)"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceAuthURLs/okta-org-server",
+  "conformance_test.go::TestConformanceAuthURLs/okta-custom-auth-server",
+  "conformance_test.go::TestConformanceUserMapping/okta-standard",
+  "conformance_test.go::TestConformanceConfigAndHelpers/okta-logout-with-redirect-and-state",
+  "drivers_and_security_test.go::TestAzureOktaGitLabDiscordEndToEnd",
+]
 
 [[ability]]
 id = "driver-gitlab"
 upstream = "SocialiteProviders\\GitLab\\Provider (configurable instance_uri, /api/v4/user)"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceAuthURLs/gitlab-default",
+  "conformance_test.go::TestConformanceAuthURLs/gitlab-self-hosted",
+  "conformance_test.go::TestConformanceUserMapping/gitlab-standard",
+  "drivers_and_security_test.go::TestAzureOktaGitLabDiscordEndToEnd",
+]
 
 [[ability]]
 id = "driver-twitch"
 upstream = "SocialiteProviders\\Twitch\\Provider (Helix /helix/users with Client-ID header and data[0] unwrap)"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceAuthURLs/twitch-default",
+  "conformance_test.go::TestConformanceUserMapping/twitch-standard",
+  "drivers_and_security_test.go::TestTwitchSendsClientIDHeaderAndRejectsEmptyData",
+]
 
 [[ability]]
 id = "driver-discord"
 upstream = "SocialiteProviders\\Discord\\Provider (prompt=none, withConsent, discriminator formatting, CDN avatar URL)"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceAuthURLs/discord-default-prompt-none",
+  "conformance_test.go::TestConformanceAuthURLs/discord-with-consent",
+  "conformance_test.go::TestConformanceUserMapping/discord-legacy-discriminator-default-ext",
+  "conformance_test.go::TestConformanceUserMapping/discord-modern-zero-discriminator-gif",
+  "conformance_test.go::TestConformanceUserMapping/discord-custom-extension-webp",
+]
 
 [[ability]]
 id = "driver-twitter-oauth1"
 upstream = "Laravel\\Socialite\\One\\TwitterProvider (OAuth 1.0a RFC 5849 HMAC-SHA1 request/access token and verify_credentials)"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceAuthURLs/twitter-oauth1-urls",
+  "conformance_test.go::TestConformanceUserMapping/twitter-standard",
+  "conformance_test.go::TestConformanceOAuth1Signing/rfc5849-twitter-request-token",
+  "drivers_and_security_test.go::TestOAuth1RFC5849AppendixAVector",
+  "drivers_and_security_test.go::TestTwitterOAuth1FullThreeLeggedFlowAndSecurityChecks",
+]
 
 [[ability]]
 id = "explicit-state-and-pkce-defaults"
 upstream = "Session-coupled redirect()/user() state and opt-in PKCE"
-status = "planned"
+status = "diverged"
 core = false
+reason = "Returns explicit OAuth2Authorization and OAuth1Authorization values with OS CSPRNG state and default PKCE S256 on supporting drivers instead of mutating hidden session state. Caller-supplied PKCE verifiers must match RFC 7636 (43 to 128 unreserved characters), and UserFromCallback always clears the passed *OAuth1RequestToken on return."
+tests = [
+  "drivers_and_security_test.go::TestGoogleEndToEndWithPKCEAndRefreshPreserve",
+  "drivers_and_security_test.go::TestSecurityStatePKCEReservedParamsAndURLValidation",
+  "hardening_test.go::TestPKCEVerifierMustBeRFC7636",
+]
 
 [[ability]]
 id = "reserved-oauth-parameters"
 upstream = "AbstractProvider::with() merges arbitrary parameters over protocol fields"
-status = "planned"
+status = "diverged"
 core = false
+reason = "Rejects reserved OAuth protocol keys (client_id, client_secret, redirect_uri, response_type, state, code_challenge, code_challenge_method, code, code_verifier, grant_type) case-insensitively with ErrReservedParameter. Other keys replace the generated value in place."
+tests = [
+  "drivers_and_security_test.go::TestSecurityStatePKCEReservedParamsAndURLValidation",
+  "hardening_test.go::TestCustomParametersReplaceWithoutDuplicatingAndValidateAuthURL",
+]
 
 [[ability]]
 id = "strict-url-and-transport-hardening"
 upstream = "Custom base URLs, tenants and the HTTP client's redirect and body settings"
-status = "planned"
+status = "diverged"
 core = false
+reason = "Validates Okta base_url, GitLab instance_uri, Azure tenant/graph_url, Facebook graph_version, and Discord avatar segments; the default HTTPTransport enforces HTTPS on every request, disables redirects and automatic gzip decompression, enforces TLS 1.2+, sets connect and request timeouts, and caps responses at 1 MiB. Insecure HTTP and marked test transports in laravelsocialite require APP_ENV=testing."
+tests = [
+  "drivers_and_security_test.go::TestSecurityStatePKCEReservedParamsAndURLValidation",
+  "drivers_and_security_test.go::TestHTTPTransportEnforcesHTTPSNoRedirectsBodyCapAndErrorSanitization",
+  "hardening_test.go::TestTransportErrorsOmitRequestURL",
+  "laravelsocialite/adapter_test.go::TestTestTransportsAndInsecureHTTPRequireTestingEnv",
+]
 
 [[ability]]
 id = "secret-free-errors"
 upstream = "Guzzle RequestException messages (request URL and response body excerpt) and json_decode results"
-status = "planned"
+status = "diverged"
 core = false
+reason = "Error strings never contain request URLs, JSON input bytes, or provider-controlled HTTP error bodies: HTTPStatusError exposes only StatusCode and a locally defined Category across Error, String, GoString, Format, LogValue, and MarshalJSON."
+tests = [
+  "hardening_test.go::TestTokenEndpointErrorsNeverEchoSecrets",
+  "hardening_test.go::TestUserinfoErrorsNeverEchoAccessToken",
+  "drivers_and_security_test.go::TestDebugRedactionCoversAllSecretBearingTypes",
+]
 
 [[ability]]
 id = "oauth1-strict-token-responses"
 upstream = "League\\OAuth1\\Client\\Server\\Server parses token responses with parse_str (last duplicate wins)"
-status = "planned"
+status = "diverged"
 core = false
+reason = "OAuth 1.0a token responses with repeated parameters, malformed percent-encoding, non-UTF-8 raw or decoded bytes, or more than 64 parameters are rejected in O(n) time, and oauth_callback_confirmed must equal true."
+tests = [
+  "hardening_test.go::TestOAuth1TokenResponsesAreStrictAndSignatureExcludesURIParam",
+]
 
 [[ability]]
 id = "user-email-verified"
 upstream = "Two\\User and OAuth2\\User expose email without a verification flag (only Okta maps email_verified)"
-status = "planned"
+status = "diverged"
 core = false
+reason = "SocialUser adds EmailVerified (*bool), populated only from explicit provider claims (Google, Okta, Slack OpenID email_verified; Discord verified) and nil otherwise; empty or whitespace-only user IDs are rejected."
+tests = [
+  "hardening_test.go::TestEmailVerifiedReflectsOnlyExplicitProviderClaims",
+  "hardening_test.go::TestEmptyUserIdentifiersAreRejected",
+]
 
 [[ability]]
 id = "id-token-user-from-token"
 upstream = "GoogleProvider and FacebookProvider userFromToken() verifying ID token JWTs against provider JWKS"
-status = "planned"
+status = "diverged"
 core = false
+reason = "Not ported: UserFromToken always treats its input as an access token and calls the userinfo endpoint. Verify ID tokens with an OpenID Connect library."
 
 [[ability]]
 id = "discord-boolean-allow-gif-config"
 upstream = "ConfigTrait::getConfig() treats false as empty and falls back to default true"
-status = "planned"
+status = "diverged"
 core = false
+reason = "Respects explicit allow_gif_avatars=false so animated avatar hashes use AvatarDefaultExtension instead of .gif."
+tests = [
+  "drivers_and_security_test.go::TestAzureOktaGitLabDiscordEndToEnd",
+  "laravelsocialite/adapter_test.go::TestConfigLoadsEnvVariablesAndIgnoresFalseSentinels",
+]
 
 [[ability]]
 id = "google-raw-compat-fields"
 upstream = "GoogleProvider::mapUserToObject() adds deprecated Socialite 4.0 id, verified_email, and link keys into getRaw()"
-status = "planned"
+status = "diverged"
 core = false
+reason = "Preserves the provider's original JSON object in SocialUser.Raw without injecting deprecated Socialite 4.0 compatibility fields."
+tests = [
+  "conformance_test.go::TestConformanceUserMapping/google-standard",
+]
