@@ -2,6 +2,8 @@ package socialiteproviders_test
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -291,8 +293,17 @@ func TestAzureOktaGitLabDiscordEndToEnd(t *testing.T) {
 		case strings.Contains(req.URL, "graph.microsoft.com"):
 			return sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"id":"az-1","displayName":"Adele","userPrincipalName":"adele@contoso.onmicrosoft.com","mail":"adele@contoso.com"}`)}, nil
 		case strings.Contains(req.URL, "okta.com/oauth2/default/v1/token"):
-			if !strings.HasPrefix(headerValue(req.Headers, "Authorization"), "Basic ") {
-				t.Fatalf("expected Okta Basic auth header on refresh")
+			wantBasic := "Basic " + base64.StdEncoding.EncodeToString([]byte("ok-id:ok-sec"))
+			if got := headerValue(req.Headers, "Authorization"); got != wantBasic {
+				t.Fatalf("Okta Basic header = %q, want %q", got, wantBasic)
+			}
+			if got := headerValue(req.Headers, "Cache-Control"); got != "no-cache" {
+				t.Fatalf("Okta Cache-Control = %q, want no-cache", got)
+			}
+			if formValue(req.FormBody, "grant_type") != "refresh_token" ||
+				formValue(req.FormBody, "refresh_token") != "ok-ref-1" ||
+				formValue(req.FormBody, "scope") != "openid profile email" {
+				t.Fatalf("unexpected Okta refresh form: %v", req.FormBody)
 			}
 			return sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"access_token":"okta-new","refresh_token":"okta-ref-2","scope":"openid profile email"}`)}, nil
 		case strings.Contains(req.URL, "okta.com/oauth2/default/v1/userinfo"):
@@ -719,12 +730,76 @@ func TestDebugRedactionCoversAllSecretBearingTypes(t *testing.T) {
 	}
 	checkAllFormats("OAuth1Authorization", auth1, tokVal, tokSec)
 
-	httpReq := sp.NewPostRequest("https://graph.facebook.com/me?access_token="+secretVal+"&appsecret_proof="+tokSec).
+	httpReq := sp.NewPostRequest("https://u:"+secretVal+"@graph.facebook.com/me?access_token="+secretVal+"&appsecret_proof="+tokSec).
 		WithHeader("Authorization", "Bearer "+secretVal).
+		WithHeader("X-Api-Key", optVal).
 		WithHeader("Cookie", "sid="+stateVal).
 		WithForm([][2]string{{"client_secret", secretVal}})
-	checkAllFormats("HTTPRequest", httpReq, secretVal, tokSec, stateVal)
+	checkAllFormats("HTTPRequest", httpReq, secretVal, optVal, tokSec, stateVal)
 
 	httpResp := sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"access_token":"` + secretVal + `"}`)}
 	checkAllFormats("HTTPResponse", httpResp, secretVal)
+
+	// Verify OAuth2Provider and OAuth1Provider redact userinfo/query in configured endpoint URLs.
+	oauth2Spec := sp.StandardOAuth2Spec(
+		"custom",
+		"https://u:"+secretVal+"@idp.example.test/auth?key="+optVal,
+		"https://u:"+tokSec+"@idp.example.test/token?secret="+verifVal,
+		"https://idp.example.test/user?token="+tokVal,
+	)
+	checkAllFormats("OAuth2Provider", sp.NewOAuth2Provider(creds, oauth2Spec), secretVal, optVal, tokSec, verifVal, tokVal)
+
+	oauth1Spec := sp.OAuth1Spec{
+		Name:            "custom1",
+		RequestTokenURL: "https://u:" + secretVal + "@idp.example.test/req?k=" + optVal,
+		AuthorizeURL:    "https://idp.example.test/auth?t=" + tokVal,
+		AccessTokenURL:  "https://idp.example.test/acc?s=" + tokSec,
+		UserDetailsURL:  "https://idp.example.test/me?v=" + verifVal,
+	}
+	checkAllFormats("OAuth1Provider", sp.NewOAuth1Provider(creds, oauth1Spec), secretVal, optVal, tokSec, verifVal, tokVal)
+}
+
+func TestHTTPTransportIgnoresMutatedDefaultTransportAndReusesPool(t *testing.T) {
+	// Mutate global http.DefaultTransport to skip TLS verification; HTTPTransport MUST NOT inherit it.
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		t.Skip("http.DefaultTransport is not *http.Transport")
+	}
+	origTLS := base.TLSClientConfig
+	base.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	t.Cleanup(func() { base.TLSClientConfig = origTLS })
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer tlsSrv.Close()
+
+	tr := sp.NewHTTPTransport()
+	_, err := tr.Send(context.Background(), sp.NewGetRequest(tlsSrv.URL))
+	if !errors.Is(err, sp.ErrTransport) {
+		t.Fatalf("expected ErrTransport against self-signed TLS despite mutated DefaultTransport, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "TLS handshake failed") {
+		t.Fatalf("expected TLS handshake failed category, got %q", err.Error())
+	}
+}
+
+func TestLargeNumericUserIDPreservesPrecision(t *testing.T) {
+	// 9007199254740993 = 2^53 + 1, which float64 rounds to 9007199254740992.
+	mock := &mockTransport{handler: func(_ sp.HTTPRequest) (sp.HTTPResponse, error) {
+		return sp.HTTPResponse{
+			StatusCode: 200,
+			Body:       []byte(`{"id":9007199254740993,"username":"snowflake","name":"Snowflake"}`),
+		}, nil
+	}}
+	creds, _ := sp.NewProviderCredentials("gl-id", "gl-sec", "https://app.example.test/cb")
+	gl, _ := sp.NewGitLab(creds).WithTransport(mock).Build()
+	user, err := gl.UserFromToken(context.Background(), "gl-tok")
+	if err != nil {
+		t.Fatalf("UserFromToken: %v", err)
+	}
+	if user.ID != "9007199254740993" {
+		t.Fatalf("large numeric ID lost precision: got %q, want 9007199254740993", user.ID)
+	}
 }

@@ -21,12 +21,42 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	sp "github.com/bowerbird-si/laravel-go-socialite-providers"
 )
 
+type oauthFlowRecord struct {
+	Driver   string
+	Issuer   string
+	State    string
+	Verifier string
+}
+
+// atomicFlowStore models an atomic server-side session store holding one login
+// transaction per session ID so concurrent callbacks cannot race or split state/verifier.
+type atomicFlowStore struct {
+	mu    sync.Mutex
+	flows map[string]oauthFlowRecord
+}
+
+func (s *atomicFlowStore) Put(sessionID string, rec oauthFlowRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flows[sessionID] = rec
+}
+
+func (s *atomicFlowStore) Take(sessionID string) (oauthFlowRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.flows[sessionID]
+	delete(s.flows, sessionID)
+	return rec, ok
+}
+
 // Example runs a complete Google sign-in with CSRF state and PKCE S256 against an
-// offline stub transport, demonstrating atomic session consumption and replay rejection.
+// offline stub transport, demonstrating single-record atomic session consumption
+// and replay rejection.
 func Example() {
 	stub := sp.TransportFunc(func(_ context.Context, req sp.HTTPRequest) (sp.HTTPResponse, error) {
 		switch req.URL {
@@ -57,36 +87,42 @@ func Example() {
 		return
 	}
 
-	// 1. Redirect route: store state and PKCE verifier in an atomic server-side session.
+	store := &atomicFlowStore{flows: make(map[string]oauthFlowRecord)}
+	const sessionID = "sess-1"
+
+	// 1. Redirect route: store state, verifier, driver, and issuer in one atomic record.
 	auth, err := google.AuthorizationRequest()
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
-	session := map[string]string{
-		"oauth_state":    auth.State.Value(),
-		"oauth_verifier": auth.PKCEVerifier.Value(),
+	store.Put(sessionID, oauthFlowRecord{
+		Driver:   "google",
+		Issuer:   "https://accounts.google.com",
+		State:    auth.State.Value(),
+		Verifier: auth.PKCEVerifier.Value(),
+	})
+
+	// 2. Callback route: atomically consume the record BEFORE ExchangeCode.
+	handleCallback := func(sid, code, browserState string) (*sp.SocialUser, error) {
+		rec, ok := store.Take(sid)
+		if !ok || rec.Driver != "google" {
+			return nil, sp.ErrStateMismatch
+		}
+		return google.ExchangeCode(context.Background(), code, browserState, rec.State, rec.Verifier)
 	}
 
-	// 2. Callback route: remove stored values BEFORE calling ExchangeCode.
-	handleCallback := func(code, callbackState string) (*sp.SocialUser, error) {
-		expectedState := session["oauth_state"]
-		verifier := session["oauth_verifier"]
-		delete(session, "oauth_state")
-		delete(session, "oauth_verifier")
-		return google.ExchangeCode(context.Background(), code, callbackState, expectedState, verifier)
-	}
-
-	callbackState := auth.State.Value()
-	user, err := handleCallback("code-from-google", callbackState)
+	// The browser sends back the state query parameter from the redirect URL.
+	browserCallbackState := auth.State.Value()
+	user, err := handleCallback(sessionID, "code-from-google", browserCallbackState)
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
 	fmt.Printf("Signed in %s (%s, verified=%t)\n", user.Name, user.Email, user.EmailVerified != nil && *user.EmailVerified)
 
-	// 3. Replaying the same callback fails because state and verifier were already consumed.
-	_, replayErr := handleCallback("code-from-google", callbackState)
+	// 3. Replaying the same callback fails because Take already consumed the record.
+	_, replayErr := handleCallback(sessionID, "code-from-google", browserCallbackState)
 	fmt.Printf("Replay rejected: %t\n", errors.Is(replayErr, sp.ErrStateMismatch))
 
 	// Output:
@@ -104,21 +140,24 @@ Follows [socialiteproviders/manager](https://github.com/SocialiteProviders/Manag
 
 | Parity level | Abilities | Covered | Diverged | Planned | PHP fixtures | Last verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| full | 22 | 13 | 9 | 0 | 50 | 2026-12-14 |
+| full | 22 | 10 | 12 | 0 | 50 | 2026-12-14 |
 
 Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/laravel-go-socialite-providers/blob/main/parity.toml), with the tests that cover it or the reason it differs.
 <!-- /kit:parity -->
 
 ## Differences from PHP
 
-- **Explicit state hand-off and PKCE `S256` defaults:** `AuthorizationRequest` and `RequestToken` return explicit `OAuth2Authorization` and `OAuth1Authorization` values with OS CSPRNG `state` and default PKCE `S256` on supporting drivers (toggleable via `.PKCE(bool)`) instead of mutating hidden session state. Remove stored values from an atomic server-side session before the callback call; `UserFromCallback` clears `*OAuth1RequestToken` before returning, and PKCE verifiers must satisfy RFC 7636.
-- **Reserved protocol parameters rejected in `WithParam`/`WithParams`:** `client_id`, `client_secret`, `redirect_uri`, `response_type`, `state`, `code_challenge`, `code_challenge_method`, `code`, `code_verifier`, and `grant_type` cannot be overridden via custom parameters (`ErrReservedParameter`). Other keys (such as `scope`) replace the generated value in place.
-- **Strict URL/segment validation and hardened HTTP transport:** custom base URLs (`okta`, `gitlab`, `azure.graph_url`) and path segments (`azure.tenant`, `okta.auth_server_id`, `facebook.graph_version`, Discord avatar segments) are strictly validated; the default `HTTPTransport` enforces HTTPS on every request, disables redirects and automatic gzip decompression, requires TLS 1.2+, sets timeouts, and caps responses at 1 MiB. In `laravelsocialite`, insecure HTTP and marked test transports require `APP_ENV=testing`.
-- **Secret-free errors:** error strings never include request URLs, JSON input bytes, or provider-controlled HTTP error bodies (`*HTTPStatusError` exposes only `StatusCode` and a locally defined `Category`).
-- **Strict OAuth 1.0a token responses:** responses with repeated parameters, malformed percent-encoding, non-UTF-8 raw or decoded bytes, or more than 64 parameters fail in O(n) time, and `oauth_callback_confirmed` must equal `true`.
+- **Explicit redirect URIs in config (`manager-config`):** `DriverConfig` and `laravelsocialite` require explicit validated redirect URIs (`https://`, or `http://` only for loopback hosts `localhost`, `127.0.0.1`, `::1`) rather than PHP relative or callable redirect callbacks.
+- **Azure per-provider proxy omitted (`driver-azure`):** Azure covers configurable tenant, Graph `/v1.0/me` mapping, and logout URLs; configure HTTP proxies via `HTTP_PROXY`/`HTTPS_PROXY` or a custom `Transport`.
+- **Okta management helpers omitted (`driver-okta`):** Okta covers configurable `base_url`, `auth_server_id`, logout URLs, and HTTP Basic Auth refresh; PHP Okta's client-credentials grant, token revocation, and token introspection methods are not ported.
+- **Explicit state hand-off and PKCE `S256` defaults:** `AuthorizationRequest` and `RequestToken` return explicit `OAuth2Authorization` and `OAuth1Authorization` values with OS CSPRNG `state` and default PKCE `S256` on supporting drivers (toggleable via `.PKCE(bool)`) instead of mutating hidden session state. Consume one atomic session record before the callback call; `UserFromCallback` clears `*OAuth1RequestToken` before returning, and PKCE verifiers must satisfy RFC 7636.
+- **Reserved protocol parameters and key syntax (`WithParam`/`WithParams`):** Enforces `[A-Za-z0-9_-]` (blocking dot, space, and bracket aliases) and rejects `client_id`, `client_secret`, `redirect_uri`, `response_type`, `state`, `code_challenge`, `code_challenge_method`, `code`, `code_verifier`, and `grant_type` case-insensitively (`ErrReservedParameter`). Allowed keys replace generated fields case-insensitively.
+- **Strict URL/segment validation and package-owned HTTP transport:** Custom base URLs (`okta`, `gitlab`, `azure.graph_url`), browser authorization URLs (`AuthURL`, `AuthorizeURL`), redirect URIs (`https://` or loopback `http://`), and path segments (`azure.tenant`, `okta.auth_server_id`, `facebook.graph_version`, Discord avatar segments) are strictly validated. `HTTPTransport` builds and reuses its own `*http.Transport` with TLS 1.2+ verification (never inheriting global `http.DefaultTransport`), enforces HTTPS on every request, disables redirects and automatic gzip decompression, sets timeouts, and caps responses at 1 MiB. In `laravelsocialite`, insecure HTTP and marked test transports require `APP_ENV=testing` on `Package.Register` and `Config.BuildManagerForEnv`.
+- **Secret-free errors:** Transport errors return fixed local categories (preserving `context.Canceled` and `context.DeadlineExceeded`) without echoing URLs, malformed `Location` headers, or response lines; `*HTTPStatusError` exposes only `StatusCode` and `Category`.
+- **Strict OAuth 1.0a token responses:** Streams responses with `bytes.SplitSeq` and rejects repeated parameters, malformed percent-encoding, non-UTF-8 raw or decoded bytes, or more than 64 parameters in O(n) time; `oauth_callback_confirmed` must equal `true`.
 - **`EmailVerified`, non-empty IDs, and unmodified Google `Raw`:** `SocialUser.EmailVerified` is populated only from explicit provider claims (`google`, `okta`, `slack-openid`, `discord`) and is `nil` otherwise; empty user IDs are rejected; Google's `user.Raw` keeps the provider's original JSON without injecting deprecated Socialite 4.0 `id`, `verified_email`, and `link` keys.
 - **ID tokens in `UserFromToken` not ported:** `UserFromToken` always treats its input as an access token and calls the userinfo endpoint. Use an OpenID Connect library for JWT ID tokens.
-- **Discord `allow_gif_avatars=false` respected:** setting `allow_gif_avatars=false` disables `.gif` avatar URLs as configured.
+- **Discord `allow_gif_avatars=false` respected:** Setting `allow_gif_avatars=false` disables `.gif` avatar URLs as configured.
 
 See [Migrating from PHP](docs/migrating-from-php.md) for side-by-side examples.
 
@@ -137,7 +176,7 @@ The root `socialiteproviders` package uses only the Go standard library (zero th
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-34 tests · 50 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
+40 tests · 50 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

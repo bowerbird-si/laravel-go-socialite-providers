@@ -33,8 +33,9 @@ tests = [
 [[ability]]
 id = "manager-config"
 upstream = "SocialiteProviders\\Manager\\Config and config/services.php driver loading"
-status = "covered"
+status = "diverged"
 core = true
+reason = "Loads credentials, derived callback URLs, and driver options while ignoring false sentinels, but requires explicit validated redirect URIs (https:// or loopback http://) instead of PHP relative or callable redirect callbacks."
 tests = [
   "laravelsocialite/adapter_test.go::TestConfigLoadsEnvVariablesAndIgnoresFalseSentinels",
   "laravelsocialite/adapter_test.go::TestTestTransportsAndInsecureHTTPRequireTestingEnv",
@@ -107,8 +108,9 @@ tests = [
 [[ability]]
 id = "driver-azure"
 upstream = "SocialiteProviders\\Azure\\Provider (configurable tenant, Graph /v1.0/me, logout URL)"
-status = "covered"
+status = "diverged"
 core = true
+reason = "Covers configurable tenant, Graph /v1.0/me mapping, and logout URL; omits PHP Azure's per-provider proxy option (configure proxies through HTTP_PROXY/HTTPS_PROXY or a custom Transport)."
 tests = [
   "conformance_test.go::TestConformanceAuthURLs/azure-default-common",
   "conformance_test.go::TestConformanceAuthURLs/azure-custom-tenant",
@@ -120,8 +122,9 @@ tests = [
 [[ability]]
 id = "driver-okta"
 upstream = "SocialiteProviders\\Okta\\Provider (configurable base_url, auth_server_id, logout URL, Basic Auth refresh)"
-status = "covered"
+status = "diverged"
 core = true
+reason = "Covers configurable base_url, auth_server_id, logout URL, and HTTP Basic Auth refresh; omits PHP Okta's client-credentials grant, token revocation, and token introspection helpers."
 tests = [
   "conformance_test.go::TestConformanceAuthURLs/okta-org-server",
   "conformance_test.go::TestConformanceAuthURLs/okta-custom-auth-server",
@@ -196,10 +199,11 @@ id = "reserved-oauth-parameters"
 upstream = "AbstractProvider::with() merges arbitrary parameters over protocol fields"
 status = "diverged"
 core = false
-reason = "Rejects reserved OAuth protocol keys (client_id, client_secret, redirect_uri, response_type, state, code_challenge, code_challenge_method, code, code_verifier, grant_type) case-insensitively with ErrReservedParameter. Other keys replace the generated value in place."
+reason = "Enforces unambiguous [A-Za-z0-9_-] extension parameter syntax (blocking dot, space, and bracket aliases) and rejects reserved OAuth protocol keys case-insensitively with ErrReservedParameter. Allowed keys replace generated fields case-insensitively."
 tests = [
   "drivers_and_security_test.go::TestSecurityStatePKCEReservedParamsAndURLValidation",
   "hardening_test.go::TestCustomParametersReplaceWithoutDuplicatingAndValidateAuthURL",
+  "hardening_test.go::TestReservedParameterAliasesAndDeterministicPKCERequirement",
 ]
 
 [[ability]]
@@ -207,11 +211,13 @@ id = "strict-url-and-transport-hardening"
 upstream = "Custom base URLs, tenants and the HTTP client's redirect and body settings"
 status = "diverged"
 core = false
-reason = "Validates Okta base_url, GitLab instance_uri, Azure tenant/graph_url, Facebook graph_version, and Discord avatar segments; the default HTTPTransport enforces HTTPS on every request, disables redirects and automatic gzip decompression, enforces TLS 1.2+, sets connect and request timeouts, and caps responses at 1 MiB. Insecure HTTP and marked test transports in laravelsocialite require APP_ENV=testing."
+reason = "Validates Okta base_url, GitLab instance_uri, Azure tenant/graph_url, Facebook graph_version, Discord avatar segments, browser authorization URLs, and redirect URIs (https:// or loopback http://); the package-owned HTTPTransport enforces HTTPS, disables redirects and automatic gzip decompression, enforces TLS 1.2+ independently of http.DefaultTransport, reuses bounded pools, sets timeouts, and caps responses at 1 MiB. Insecure HTTP and marked test transports in laravelsocialite require APP_ENV=testing."
 tests = [
   "drivers_and_security_test.go::TestSecurityStatePKCEReservedParamsAndURLValidation",
   "drivers_and_security_test.go::TestHTTPTransportEnforcesHTTPSNoRedirectsBodyCapAndErrorSanitization",
+  "drivers_and_security_test.go::TestHTTPTransportIgnoresMutatedDefaultTransportAndReusesPool",
   "hardening_test.go::TestTransportErrorsOmitRequestURL",
+  "hardening_test.go::TestBrowserAuthorizationURLsAndRedirectURIEnforceHTTPSAndLoopback",
   "laravelsocialite/adapter_test.go::TestTestTransportsAndInsecureHTTPRequireTestingEnv",
 ]
 
@@ -220,10 +226,11 @@ id = "secret-free-errors"
 upstream = "Guzzle RequestException messages (request URL and response body excerpt) and json_decode results"
 status = "diverged"
 core = false
-reason = "Error strings never contain request URLs, JSON input bytes, or provider-controlled HTTP error bodies: HTTPStatusError exposes only StatusCode and a locally defined Category across Error, String, GoString, Format, LogValue, and MarshalJSON."
+reason = "Error strings use fixed local categories and never contain request URLs, malformed redirect Location headers, JSON input bytes, or provider-controlled HTTP error bodies: HTTPStatusError exposes only StatusCode and Category across Error, String, GoString, Format, LogValue, and MarshalJSON."
 tests = [
   "hardening_test.go::TestTokenEndpointErrorsNeverEchoSecrets",
   "hardening_test.go::TestUserinfoErrorsNeverEchoAccessToken",
+  "hardening_test.go::TestTransportErrorsNeverLeakMalformedLocationOrHeadersOrBodyError",
   "drivers_and_security_test.go::TestDebugRedactionCoversAllSecretBearingTypes",
 ]
 

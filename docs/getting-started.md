@@ -22,8 +22,8 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"sync"
 
 	sp "github.com/bowerbird-si/laravel-go-socialite-providers"
 )
@@ -57,31 +57,45 @@ func main() {
 		panic(err)
 	}
 
-	// 1. Redirect step: persist state and PKCE verifier in an atomic server-side session.
+	// 1. Redirect step: persist state, verifier, driver, and issuer in one atomic record.
 	auth, err := google.AuthorizationRequest()
 	if err != nil {
 		panic(err)
 	}
-	session := map[string]string{
-		"oauth_state":    auth.State.Value(),
-		"oauth_verifier": auth.PKCEVerifier.Value(),
+	type flowRecord struct{ Driver, Issuer, State, Verifier string }
+	var mu sync.Mutex
+	flows := map[string]flowRecord{
+		"sess-1": {
+			Driver:   "google",
+			Issuer:   "https://accounts.google.com",
+			State:    auth.State.Value(),
+			Verifier: auth.PKCEVerifier.Value(),
+		},
+	}
+	takeFlow := func(sid string) (flowRecord, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		rec, ok := flows[sid]
+		delete(flows, sid)
+		return rec, ok
 	}
 
-	// 2. Callback step: delete stored state and verifier BEFORE calling ExchangeCode.
-	expectedState := session["oauth_state"]
-	verifier := session["oauth_verifier"]
-	delete(session, "oauth_state")
-	delete(session, "oauth_verifier")
+	// 2. Callback step: consume the record atomically BEFORE ExchangeCode.
+	browserCallbackState := auth.State.Value()
+	rec, ok := takeFlow("sess-1")
+	if !ok || rec.Driver != "google" {
+		panic(sp.ErrStateMismatch)
+	}
 
-	user, err := google.ExchangeCode(context.Background(), "code-from-google", auth.State.Value(), expectedState, verifier)
+	user, err := google.ExchangeCode(context.Background(), "code-from-google", browserCallbackState, rec.State, rec.Verifier)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("Signed in %s (%s)\n", user.Name, user.Email)
 
-	// Replaying the callback against the same session fails with ErrStateMismatch.
-	_, replayErr := google.ExchangeCode(context.Background(), "code-from-google", auth.State.Value(), session["oauth_state"], session["oauth_verifier"])
-	fmt.Printf("Replay rejected: %t\n", errors.Is(replayErr, sp.ErrStateMismatch))
+	// Replaying the callback fails because takeFlow already consumed the record.
+	_, ok = takeFlow("sess-1")
+	fmt.Printf("Replay rejected: %t\n", !ok)
 }
 ```
 

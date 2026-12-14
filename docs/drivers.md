@@ -49,8 +49,8 @@ Use `manager.OAuth2(name)` for the 10 OAuth 2.0 drivers and `manager.OAuth1("twi
 
 ### Microsoft Azure / Entra ID (`azure`)
 
-- `AZURE_TENANT` defaults to `"common"`. Pin your tenant ID or domain for single-tenant apps (validated against `[A-Za-z0-9._-]`).
-- Maps `Email` from `userPrincipalName` only (`mail` remains in `user.Raw`) and keeps `user.EmailVerified == nil`.
+- `AZURE_TENANT` defaults to `"common"`. For single-tenant apps, pin your exact tenant ID or domain (validated against `[A-Za-z0-9._-]`).
+- Maps `Email` from `userPrincipalName` only (`mail` remains in `user.Raw`) and keeps `user.EmailVerified == nil`. `user.Raw` is the Microsoft Graph `/me` response and has no `tid` claim by default; for multi-tenant apps restricting allowed tenants, verify `tid` from a validated OIDC ID token.
 - Build a logout URL with `NewAzure(creds).Tenant(tenant).LogoutURL(postLogoutRedirectURI)`.
 
 ### Okta (`okta`)
@@ -63,6 +63,7 @@ Use `manager.OAuth2(name)` for the 10 OAuth 2.0 drivers and `manager.OAuth1("twi
 ### GitLab (`gitlab`)
 
 - Defaults to `https://gitlab.com/`. Set `GITLAB_BASE_URI` (`instance_uri` or `host`) for a self-hosted HTTPS instance.
+- When supporting multiple GitLab instances, key accounts on `(driver, instance_uri, user.ID)` so independent instances' numeric IDs cannot collide.
 
 ### Twitch (`twitch`)
 

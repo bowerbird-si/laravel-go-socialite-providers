@@ -282,8 +282,12 @@ func TestConformanceAuthURLs(t *testing.T) {
 				if got, want := twitter.RequestTokenURL(), strField(expected, "request_token_url", ""); got != want {
 					t.Fatalf("request_token_url = %q, want %q", got, want)
 				}
-				if got, want := twitter.AuthorizationURL(tempToken), strField(expected, "authorize_url", ""); got != want {
-					t.Fatalf("authorize_url = %q, want %q", got, want)
+				gotAuthURL, err := twitter.AuthorizationURL(tempToken)
+				if err != nil {
+					t.Fatalf("AuthorizationURL: %v", err)
+				}
+				if want := strField(expected, "authorize_url", ""); gotAuthURL != want {
+					t.Fatalf("authorize_url = %q, want %q", gotAuthURL, want)
 				}
 				if got, want := twitter.AccessTokenURL(), strField(expected, "access_token_url", ""); got != want {
 					t.Fatalf("access_token_url = %q, want %q", got, want)
@@ -494,6 +498,9 @@ func TestConformanceConfigAndHelpers(t *testing.T) {
 
 				actual := make(map[string]string, len(captured))
 				for _, kv := range captured {
+					if _, dup := actual[kv[0]]; dup {
+						t.Fatalf("duplicate token form field %q", kv[0])
+					}
 					actual[kv[0]] = kv[1]
 				}
 				expectedRaw := mapField(expected, "fields")

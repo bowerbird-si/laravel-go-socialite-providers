@@ -220,13 +220,15 @@ func (p *OAuth2Provider) clone() *OAuth2Provider {
 	}
 }
 
-// String returns a redacted representation of p.
+// String returns a redacted representation of p with endpoint userinfo/query stripped.
 func (p *OAuth2Provider) String() string {
 	if p == nil {
 		return "OAuth2Provider{<nil>}"
 	}
 	return fmt.Sprintf("OAuth2Provider{Name:%q, Credentials:%s, AuthURL:%q, TokenURL:%q, UserURL:%q, Scopes:%v, UsePKCE:%t, Stateless:%t}",
-		p.spec.Name, p.credentials.String(), p.spec.AuthURL, p.spec.TokenURL, p.spec.UserURL, p.scopes, p.usePKCE, p.stateless)
+		p.spec.Name, p.credentials.String(),
+		redactURLForDiag(p.spec.AuthURL), redactURLForDiag(p.spec.TokenURL), redactURLForDiag(p.spec.UserURL),
+		p.scopes, p.usePKCE, p.stateless)
 }
 
 // GoString returns a redacted representation of p.
@@ -243,9 +245,9 @@ func (p *OAuth2Provider) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("name", p.spec.Name),
 		slog.Any("credentials", p.credentials),
-		slog.String("auth_url", p.spec.AuthURL),
-		slog.String("token_url", p.spec.TokenURL),
-		slog.String("user_url", p.spec.UserURL),
+		slog.String("auth_url", redactURLForDiag(p.spec.AuthURL)),
+		slog.String("token_url", redactURLForDiag(p.spec.TokenURL)),
+		slog.String("user_url", redactURLForDiag(p.spec.UserURL)),
 		slog.Any("scopes", p.scopes),
 		slog.Bool("use_pkce", p.usePKCE),
 		slog.Bool("stateless", p.stateless),
@@ -401,18 +403,29 @@ func (p *OAuth2Provider) AuthorizationRequest() (OAuth2Authorization, error) {
 }
 
 // AuthorizationURLWithState builds an authorization URL using caller-supplied state
-// and optional PKCE verifier.
+// and PKCE verifier. When PKCE is enabled, pkceVerifier is required and validated
+// against RFC 7636 Section 4.1.
 //
 // Intended for deterministic testing and conformance verification against PHP fixtures.
 // Production callers should use AuthorizationRequest.
 func (p *OAuth2Provider) AuthorizationURLWithState(state, pkceVerifier string) (string, error) {
-	if p.usePKCE && pkceVerifier != "" && !IsValidPKCEVerifier(pkceVerifier) {
-		return "", ErrInvalidPKCEVerifier
+	if p.usePKCE {
+		if pkceVerifier == "" {
+			return "", ErrMissingPKCEVerifier
+		}
+		if !IsValidPKCEVerifier(pkceVerifier) {
+			return "", ErrInvalidPKCEVerifier
+		}
 	}
 	return p.buildAuthURL(state, pkceVerifier)
 }
 
 func (p *OAuth2Provider) buildAuthURL(state, pkceVerifier string) (string, error) {
+	parsedAuth, err := ValidateRequestURL(p.spec.AuthURL, "auth_url", transportAllowsInsecureHTTP(p.transport))
+	if err != nil {
+		return "", err
+	}
+
 	fields := [][2]string{
 		{"client_id", p.credentials.ClientID()},
 		{"redirect_uri", p.credentials.RedirectURI()},
@@ -450,17 +463,6 @@ func (p *OAuth2Provider) buildAuthURL(state, pkceVerifier string) (string, error
 		setField(&fields, kv[0], kv[1])
 	}
 
-	if strings.ContainsRune(p.spec.AuthURL, '#') {
-		return "", invalidURLErr("auth_url", "authorization URL must not contain a fragment")
-	}
-	parsedAuth, err := url.Parse(p.spec.AuthURL)
-	if err != nil || parsedAuth.Scheme == "" || parsedAuth.Hostname() == "" {
-		return "", invalidURLErr("auth_url", "malformed authorization URL")
-	}
-	if parsedAuth.Fragment != "" {
-		return "", invalidURLErr("auth_url", "authorization URL must not contain a fragment")
-	}
-
 	existingKeys := make(map[string]struct{})
 	if parsedAuth.RawQuery != "" {
 		for _, pair := range strings.Split(parsedAuth.RawQuery, "&") {
@@ -475,15 +477,16 @@ func (p *OAuth2Provider) buildAuthURL(state, pkceVerifier string) (string, error
 			if err := CheckNotReservedParam(key); err != nil {
 				return "", err
 			}
-			if _, dup := existingKeys[key]; dup {
+			lowerKey := strings.ToLower(key)
+			if _, dup := existingKeys[lowerKey]; dup {
 				return "", invalidURLErr("auth_url", "authorization URL contains duplicate query parameter")
 			}
-			existingKeys[key] = struct{}{}
+			existingKeys[lowerKey] = struct{}{}
 		}
 	}
 
 	for _, kv := range fields {
-		if _, collides := existingKeys[kv[0]]; collides {
+		if _, collides := existingKeys[strings.ToLower(kv[0])]; collides {
 			return "", invalidURLErr("auth_url", fmt.Sprintf("authorization URL query already defines parameter %q", kv[0]))
 		}
 	}
@@ -813,7 +816,8 @@ func mapChecked(mapper UserMapper, raw map[string]any) (MappedProfile, error) {
 
 func setField(fields *[][2]string, key, value string) {
 	for i := range *fields {
-		if (*fields)[i][0] == key {
+		if strings.EqualFold((*fields)[i][0], key) {
+			(*fields)[i][0] = key
 			(*fields)[i][1] = value
 			return
 		}

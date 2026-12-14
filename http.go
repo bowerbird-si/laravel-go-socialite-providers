@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,9 +30,9 @@ const DefaultUserAgent = "laravel-go-socialite-providers/" + Version
 
 // HTTPRequest describes an outbound HTTP request executed by a Transport.
 //
-// Its formatting, logging, and JSON marshaling methods redact sensitive headers
-// (Authorization, Proxy-Authorization, Cookie, Set-Cookie), all query values,
-// any fragment, and all form body values.
+// Its formatting, logging, and JSON marshaling methods omit all header values,
+// all query parameters, userinfo, fragments, and all form body values, emitting
+// only method, redacted endpoint (scheme://host/path), header names, and form keys.
 type HTTPRequest struct {
 	// Method is the HTTP method ("GET" or "POST").
 	Method string
@@ -82,38 +83,12 @@ func (r *HTTPRequest) Clear() {
 	r.FormBody = nil
 }
 
-func isSensitiveHeader(name string) bool {
-	switch strings.ToLower(name) {
-	case "authorization", "proxy-authorization", "cookie", "set-cookie":
-		return true
-	default:
-		return false
-	}
-}
-
-func redactURLQuery(raw string) string {
-	withoutFragment, _, _ := strings.Cut(raw, "#")
-	base, query, hasQuery := strings.Cut(withoutFragment, "?")
-	if !hasQuery {
-		return withoutFragment
-	}
-	parts := strings.Split(query, "&")
-	for i, pair := range parts {
-		if key, _, hasEq := strings.Cut(pair, "="); hasEq {
-			parts[i] = key + "=" + redactedMarker
-		}
-	}
-	return base + "?" + strings.Join(parts, "&")
-}
-
-func (r HTTPRequest) redactedView() (redactedURL string, headers [][2]string, formKeys []string) {
-	redactedURL = redactURLQuery(r.URL)
-	headers = make([][2]string, len(r.Headers))
-	for i, h := range r.Headers {
-		if isSensitiveHeader(h[0]) {
-			headers[i] = [2]string{h[0], redactedMarker}
-		} else {
-			headers[i] = h
+func (r HTTPRequest) redactedView() (redactedURL string, headerNames []string, formKeys []string) {
+	redactedURL = redactURLForDiag(r.URL)
+	if len(r.Headers) > 0 {
+		headerNames = make([]string, len(r.Headers))
+		for i, h := range r.Headers {
+			headerNames[i] = h[0]
 		}
 	}
 	if len(r.FormBody) > 0 {
@@ -122,13 +97,13 @@ func (r HTTPRequest) redactedView() (redactedURL string, headers [][2]string, fo
 			formKeys[i] = kv[0]
 		}
 	}
-	return redactedURL, headers, formKeys
+	return redactedURL, headerNames, formKeys
 }
 
-// String returns a redacted summary of r.
+// String returns a redacted summary of r without header values, query values, or form values.
 func (r HTTPRequest) String() string {
-	u, h, keys := r.redactedView()
-	return fmt.Sprintf("HTTPRequest{Method:%q, URL:%q, Headers:%v, FormBodyKeys:%v}", r.Method, u, h, keys)
+	u, headers, keys := r.redactedView()
+	return fmt.Sprintf("HTTPRequest{Method:%q, URL:%q, HeaderNames:%v, FormBodyKeys:%v}", r.Method, u, headers, keys)
 }
 
 // GoString returns a redacted summary of r.
@@ -139,27 +114,28 @@ func (r HTTPRequest) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, r.St
 
 // LogValue returns a redacted slog representation of r.
 func (r HTTPRequest) LogValue() slog.Value {
-	u, _, keys := r.redactedView()
+	u, headers, keys := r.redactedView()
 	return slog.GroupValue(
 		slog.String("method", r.Method),
 		slog.String("url", u),
-		slog.Int("header_count", len(r.Headers)),
+		slog.Any("header_names", headers),
+		slog.Int("header_count", len(headers)),
 		slog.Any("form_body_keys", keys),
 	)
 }
 
 // MarshalJSON encodes only redacted request metadata.
 func (r HTTPRequest) MarshalJSON() ([]byte, error) {
-	u, h, keys := r.redactedView()
+	u, headers, keys := r.redactedView()
 	return json.Marshal(struct {
-		Method       string      `json:"method"`
-		URL          string      `json:"url"`
-		Headers      [][2]string `json:"headers,omitempty"`
-		FormBodyKeys []string    `json:"form_body_keys,omitempty"`
+		Method       string   `json:"method"`
+		URL          string   `json:"url"`
+		HeaderNames  []string `json:"header_names,omitempty"`
+		FormBodyKeys []string `json:"form_body_keys,omitempty"`
 	}{
 		Method:       r.Method,
 		URL:          u,
-		Headers:      h,
+		HeaderNames:  headers,
 		FormBodyKeys: keys,
 	})
 }
@@ -268,7 +244,8 @@ func (f TransportFunc) Send(ctx context.Context, req HTTPRequest) (HTTPResponse,
 	return f(ctx, req)
 }
 
-// HTTPTransport is the hardened default Transport backed by net/http and crypto/tls.
+// HTTPTransport is the hardened default Transport backed by a package-owned
+// net/http.Transport and crypto/tls.
 //
 // On every Send call (including requests from custom drivers), it enforces:
 //   - https:// URLs only (plain http:// requires AllowInsecureHTTPForTesting).
@@ -276,7 +253,11 @@ func (f TransportFunc) Send(ctx context.Context, req HTTPRequest) (HTTPResponse,
 //   - Connect and per-request timeouts (defaults: 10s connect, 30s total).
 //   - Streaming response body cap (default: 1 MiB, returning *ResponseTooLargeError).
 //   - Disabled automatic gzip decompression (prevents decompression bombs).
-//   - TLS 1.2 minimum version with standard certificate verification.
+//   - Package-owned TLS 1.2+ transport with strict certificate verification (never
+//     inheriting process-wide mutations to http.DefaultTransport) and bounded connection
+//     pooling reused across calls.
+//
+// Do not copy an HTTPTransport after its first Send call.
 type HTTPTransport struct {
 	// AllowInsecureHTTPForTesting permits plain http:// URLs for local mock servers only.
 	// Never enable in production.
@@ -292,9 +273,13 @@ type HTTPTransport struct {
 	// RoundTripper optionally overrides the underlying net/http RoundTripper
 	// (for example, httptest.Server.Client().Transport in tests).
 	RoundTripper http.RoundTripper
+
+	rtOnce   sync.Once
+	cachedRT http.RoundTripper
 }
 
-// NewHTTPTransport returns a hardened HTTPTransport with default timeouts and size cap.
+// NewHTTPTransport returns a hardened HTTPTransport with default timeouts, bounded
+// connection pooling, and a 1 MiB response cap.
 func NewHTTPTransport() *HTTPTransport {
 	return &HTTPTransport{
 		ConnectTimeout:   DefaultConnectTimeout,
@@ -338,33 +323,43 @@ func (t *HTTPTransport) effectiveUserAgent() string {
 	return t.UserAgent
 }
 
+func newPackageHTTPTransport(connectTimeout time.Duration) *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   connectTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   connectTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		DisableCompression:    true,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: false,
+		},
+	}
+}
+
+var (
+	sharedDefaultTransportOnce sync.Once
+	sharedDefaultTransport     *HTTPTransport
+)
+
 func (t *HTTPTransport) roundTripper() http.RoundTripper {
-	if t != nil && t.RoundTripper != nil {
+	if t == nil {
+		return defaultTransport().(*HTTPTransport).roundTripper()
+	}
+	if t.RoundTripper != nil {
 		return t.RoundTripper
 	}
-	connectTimeout := t.effectiveConnectTimeout()
-	base, ok := http.DefaultTransport.(*http.Transport)
-	var tr *http.Transport
-	if ok {
-		tr = base.Clone()
-	} else {
-		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
-	}
-	tr.DialContext = (&net.Dialer{
-		Timeout:   connectTimeout,
-		KeepAlive: 30 * time.Second,
-	}).DialContext
-	tr.TLSHandshakeTimeout = connectTimeout
-	tr.DisableCompression = true
-	if tr.TLSClientConfig == nil {
-		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	} else {
-		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
-		if tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
-			tr.TLSClientConfig.MinVersion = tls.VersionTLS12
-		}
-	}
-	return tr
+	t.rtOnce.Do(func() {
+		t.cachedRT = newPackageHTTPTransport(t.effectiveConnectTimeout())
+	})
+	return t.cachedRT
 }
 
 // Send validates req.URL, executes req without following redirects, and enforces the body cap.
@@ -388,7 +383,7 @@ func (t *HTTPTransport) Send(ctx context.Context, req HTTPRequest) (HTTPResponse
 
 	httpReq, err := http.NewRequestWithContext(ctx, req.Method, parsed.String(), bodyReader)
 	if err != nil {
-		return HTTPResponse{}, sanitizeTransportError(err)
+		return HTTPResponse{}, sanitizeTransportError(err, "invalid request")
 	}
 
 	hasUserAgent := false
@@ -421,7 +416,7 @@ func (t *HTTPTransport) Send(ctx context.Context, req HTTPRequest) (HTTPResponse
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return HTTPResponse{}, sanitizeTransportError(err)
+		return HTTPResponse{}, sanitizeTransportError(err, "request failed")
 	}
 	defer resp.Body.Close()
 
@@ -433,7 +428,7 @@ func (t *HTTPTransport) Send(ctx context.Context, req HTTPRequest) (HTTPResponse
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
 	if err != nil {
 		clear(body)
-		return HTTPResponse{}, sanitizeTransportError(err)
+		return HTTPResponse{}, sanitizeTransportError(err, "response body read failed")
 	}
 	if len(body) > maxBytes {
 		clear(body)
@@ -462,5 +457,8 @@ func encodeFormBody(pairs [][2]string) string {
 }
 
 func defaultTransport() Transport {
-	return NewHTTPTransport()
+	sharedDefaultTransportOnce.Do(func() {
+		sharedDefaultTransport = NewHTTPTransport()
+	})
+	return sharedDefaultTransport
 }

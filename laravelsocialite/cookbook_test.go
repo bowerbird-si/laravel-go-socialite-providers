@@ -2,22 +2,46 @@ package laravelsocialite_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	sp "github.com/bowerbird-si/laravel-go-socialite-providers"
 	"github.com/bowerbird-si/laravel-go-socialite-providers/laravelsocialite"
 )
 
-type memorySession map[string]string
+type oauth2FlowRecord struct {
+	Driver   string
+	Issuer   string
+	State    string
+	Verifier string
+}
 
-func (m memorySession) Put(k, v string) { m[k] = v }
+type atomicOAuth2Store struct {
+	mu    sync.Mutex
+	flows map[string]oauth2FlowRecord
+}
 
-func (m memorySession) Pull(k string) string {
-	v := m[k]
-	delete(m, k)
-	return v
+func (s *atomicOAuth2Store) Put(sessionID string, rec oauth2FlowRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flows[sessionID] = rec
+}
+
+func (s *atomicOAuth2Store) Take(sessionID string) (oauth2FlowRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.flows[sessionID]
+	delete(s.flows, sessionID)
+	return rec, ok
+}
+
+type oauth1SessionRecord struct {
+	Driver      string `json:"driver"`
+	Token       string `json:"token"`
+	TokenSecret string `json:"token_secret"`
 }
 
 func TestCookbookRecipes(t *testing.T) {
@@ -26,7 +50,7 @@ func TestCookbookRecipes(t *testing.T) {
 		case sp.GoogleTokenURL:
 			return sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"access_token":"g-tok","expires_in":3600,"scope":"openid profile email"}`)}, nil
 		case sp.GoogleUserURL:
-			return sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"sub":"g-1","name":"Ada Lovelace","email":"ada@example.test","email_verified":true}`)}, nil
+			return sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"sub":"g-1","name":"Ada Lovelace","email":"email-placeholder","email_verified":true}`)}, nil
 		case sp.TwitterRequestTokenURL:
 			return sp.HTTPResponse{StatusCode: 200, Body: []byte("oauth_token=tw-temp&oauth_token_secret=tw-temp-sec&oauth_callback_confirmed=true")}, nil
 		case sp.TwitterAccessTokenURL:
@@ -36,7 +60,7 @@ func TestCookbookRecipes(t *testing.T) {
 		case "https://dev-123456.okta.com/oauth2/default/v1/token":
 			return sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"access_token":"okta-refreshed","scope":"openid profile email"}`)}, nil
 		case "https://sso.corp.example.test/oauth2/userinfo":
-			return sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"sub":"corp-42","name":"Corp User","email":"corp@example.test","email_verified":true}`)}, nil
+			return sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"sub":"corp-42","name":"Corp User","email":"email-placeholder","email_verified":true}`)}, nil
 		default:
 			return sp.HTTPResponse{StatusCode: 404}, nil
 		}
@@ -77,8 +101,8 @@ func TestCookbookRecipes(t *testing.T) {
 	}
 	ctx := app.Context(t.Context())
 
-	// Recipe 1: OAuth 2.0 redirect + atomic callback + replay rejection.
-	sess := memorySession{}
+	// Recipe 1: OAuth 2.0 redirect + single-record atomic callback + replay rejection.
+	store := &atomicOAuth2Store{flows: make(map[string]oauth2FlowRecord)}
 	google, err := laravelsocialite.OAuth2From(ctx, "google")
 	if err != nil {
 		t.Fatalf("google: %v", err)
@@ -87,18 +111,27 @@ func TestCookbookRecipes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AuthorizationRequest: %v", err)
 	}
-	sess.Put("oauth_state", auth.State.Value())
-	sess.Put("oauth_verifier", auth.PKCEVerifier.Value())
+	store.Put("sess-1", oauth2FlowRecord{
+		Driver:   "google",
+		Issuer:   "https://accounts.google.com",
+		State:    auth.State.Value(),
+		Verifier: auth.PKCEVerifier.Value(),
+	})
 
-	user, err := google.ExchangeCode(ctx, "code-1", auth.State.Value(), sess.Pull("oauth_state"), sess.Pull("oauth_verifier"))
+	browserCallbackState := auth.State.Value()
+	rec, ok := store.Take("sess-1")
+	if !ok || rec.Driver != "google" {
+		t.Fatalf("expected stored flow record")
+	}
+	user, err := google.ExchangeCode(ctx, "code-1", browserCallbackState, rec.State, rec.Verifier)
 	if err != nil || user.ID != "g-1" {
 		t.Fatalf("Recipe 1 failed: user=%v err=%v", user, err)
 	}
-	if _, err := google.ExchangeCode(ctx, "code-1", auth.State.Value(), sess.Pull("oauth_state"), sess.Pull("oauth_verifier")); !errors.Is(err, sp.ErrStateMismatch) {
-		t.Fatalf("Recipe 1 replay expected ErrStateMismatch, got %v", err)
+	if _, ok := store.Take("sess-1"); ok {
+		t.Fatalf("expected flow record to be consumed")
 	}
 
-	// Recipe 2: Twitter OAuth 1.0a flow.
+	// Recipe 2: Twitter OAuth 1.0a flow with explicit DTO persistence (since OAuth1RequestToken.MarshalJSON redacts).
 	twitter, err := laravelsocialite.OAuth1From(ctx, "twitter")
 	if err != nil {
 		t.Fatalf("twitter: %v", err)
@@ -107,8 +140,23 @@ func TestCookbookRecipes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RequestToken: %v", err)
 	}
-	stored := twAuth.RequestToken
-	twUser, err := twitter.UserFromCallback(ctx, "tw-temp", "tw-verifier", &stored)
+	encoded, err := json.Marshal(oauth1SessionRecord{
+		Driver:      "twitter",
+		Token:       twAuth.RequestToken.Token,
+		TokenSecret: twAuth.RequestToken.TokenSecret.Value(),
+	})
+	if err != nil {
+		t.Fatalf("marshal oauth1SessionRecord: %v", err)
+	}
+	var decoded oauth1SessionRecord
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("unmarshal oauth1SessionRecord: %v", err)
+	}
+	reconstructed := sp.OAuth1RequestToken{
+		Token:       decoded.Token,
+		TokenSecret: sp.NewSecret(decoded.TokenSecret),
+	}
+	twUser, err := twitter.UserFromCallback(ctx, "tw-temp", "tw-verifier", &reconstructed)
 	if err != nil || twUser.ID != "6253282" {
 		t.Fatalf("Recipe 2 failed: user=%v err=%v", twUser, err)
 	}
@@ -140,5 +188,81 @@ func TestCookbookRecipes(t *testing.T) {
 	corpUser, err := corp.UserFromToken(ctx, "corp-tok")
 	if err != nil || corpUser.ID != "corp-42" {
 		t.Fatalf("Recipe 4 failed: user=%v err=%v", corpUser, err)
+	}
+}
+
+func TestConcurrentCallbackAtomicConsumption(t *testing.T) {
+	stub := markedTestTransport{fn: func(_ context.Context, req sp.HTTPRequest) (sp.HTTPResponse, error) {
+		switch req.URL {
+		case sp.GoogleTokenURL:
+			return sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"access_token":"g-tok","expires_in":3600}`)}, nil
+		case sp.GoogleUserURL:
+			return sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"sub":"g-1","name":"Ada Lovelace","email":"email-placeholder","email_verified":true}`)}, nil
+		default:
+			return sp.HTTPResponse{StatusCode: 404}, nil
+		}
+	}}
+	app, err := bootApp(t, map[string]string{
+		"APP_ENV":           "testing",
+		"GOOGLE_APP_ID":     "g-id",
+		"GOOGLE_APP_SECRET": "g-sec",
+	}, laravelsocialite.New(func(cfg *laravelsocialite.Config) {
+		cfg.Transport = stub
+	}))
+	if err != nil {
+		t.Fatalf("bootApp: %v", err)
+	}
+	ctx := app.Context(t.Context())
+	google, err := laravelsocialite.OAuth2From(ctx, "google")
+	if err != nil {
+		t.Fatalf("google: %v", err)
+	}
+	auth, err := google.AuthorizationRequest()
+	if err != nil {
+		t.Fatalf("AuthorizationRequest: %v", err)
+	}
+
+	store := &atomicOAuth2Store{flows: make(map[string]oauth2FlowRecord)}
+	store.Put("sess-race", oauth2FlowRecord{
+		Driver:   "google",
+		Issuer:   "https://accounts.google.com",
+		State:    auth.State.Value(),
+		Verifier: auth.PKCEVerifier.Value(),
+	})
+
+	browserState := auth.State.Value()
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			rec, ok := store.Take("sess-race")
+			if !ok {
+				results <- sp.ErrStateMismatch
+				return
+			}
+			_, callErr := google.ExchangeCode(ctx, "code-race", browserState, rec.State, rec.Verifier)
+			results <- callErr
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var successes, mismatches int
+	for r := range results {
+		if r == nil {
+			successes++
+		} else if errors.Is(r, sp.ErrStateMismatch) {
+			mismatches++
+		} else {
+			t.Fatalf("unexpected concurrent callback error: %v", r)
+		}
+	}
+	if successes != 1 || mismatches != 1 {
+		t.Fatalf("concurrent callbacks: successes=%d mismatches=%d, want 1 and 1", successes, mismatches)
 	}
 }

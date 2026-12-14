@@ -223,13 +223,15 @@ func (p *OAuth1Provider) WithTransport(transport Transport) *OAuth1Provider {
 	return out
 }
 
-// String returns a redacted representation of p.
+// String returns a redacted representation of p with endpoint userinfo/query stripped.
 func (p *OAuth1Provider) String() string {
 	if p == nil {
 		return "OAuth1Provider{<nil>}"
 	}
 	return fmt.Sprintf("OAuth1Provider{Name:%q, Credentials:%s, RequestTokenURL:%q, AuthorizeURL:%q, AccessTokenURL:%q, UserDetailsURL:%q}",
-		p.spec.Name, p.credentials.String(), p.spec.RequestTokenURL, p.spec.AuthorizeURL, p.spec.AccessTokenURL, p.spec.UserDetailsURL)
+		p.spec.Name, p.credentials.String(),
+		redactURLForDiag(p.spec.RequestTokenURL), redactURLForDiag(p.spec.AuthorizeURL),
+		redactURLForDiag(p.spec.AccessTokenURL), redactURLForDiag(p.spec.UserDetailsURL))
 }
 
 // GoString returns a redacted representation of p.
@@ -246,10 +248,10 @@ func (p *OAuth1Provider) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("name", p.spec.Name),
 		slog.Any("credentials", p.credentials),
-		slog.String("request_token_url", p.spec.RequestTokenURL),
-		slog.String("authorize_url", p.spec.AuthorizeURL),
-		slog.String("access_token_url", p.spec.AccessTokenURL),
-		slog.String("user_details_url", p.spec.UserDetailsURL),
+		slog.String("request_token_url", redactURLForDiag(p.spec.RequestTokenURL)),
+		slog.String("authorize_url", redactURLForDiag(p.spec.AuthorizeURL)),
+		slog.String("access_token_url", redactURLForDiag(p.spec.AccessTokenURL)),
+		slog.String("user_details_url", redactURLForDiag(p.spec.UserDetailsURL)),
 	)
 }
 
@@ -265,15 +267,43 @@ func (p *OAuth1Provider) AccessTokenURL() string { return p.spec.AccessTokenURL 
 // UserDetailsURL returns the user details endpoint URL.
 func (p *OAuth1Provider) UserDetailsURL() string { return p.spec.UserDetailsURL }
 
-// AuthorizationURL builds the user-facing authorization redirect URL for oauthToken.
+func (p *OAuth1Provider) validateAuthorizeURL() error {
+	parsed, err := ValidateRequestURL(p.spec.AuthorizeURL, "authorize_url", transportAllowsInsecureHTTP(p.transport))
+	if err != nil {
+		return err
+	}
+	if parsed.RawQuery != "" {
+		for _, pair := range strings.Split(parsed.RawQuery, "&") {
+			if pair == "" {
+				continue
+			}
+			rawKey, _, _ := strings.Cut(pair, "=")
+			key, err := url.QueryUnescape(rawKey)
+			if err != nil {
+				return invalidURLErr("authorize_url", "authorize URL contains malformed query parameter")
+			}
+			if strings.EqualFold(key, "oauth_token") || CheckNotReservedParam(key) != nil {
+				return invalidURLErr("authorize_url", "authorize URL query contains reserved or invalid parameter")
+			}
+		}
+	}
+	return nil
+}
+
+// AuthorizationURL validates the configured AuthorizeURL (HTTPS-only by default,
+// no userinfo or fragment) and builds the user-facing authorization redirect URL
+// for oauthToken.
 //
 // PHP equivalent: League\OAuth1\Client\Server\Server::getAuthorizationUrl().
-func (p *OAuth1Provider) AuthorizationURL(oauthToken string) string {
+func (p *OAuth1Provider) AuthorizationURL(oauthToken string) (string, error) {
+	if err := p.validateAuthorizeURL(); err != nil {
+		return "", err
+	}
 	sep := "?"
 	if strings.ContainsRune(p.spec.AuthorizeURL, '?') {
 		sep = "&"
 	}
-	return p.spec.AuthorizeURL + sep + encodeFormBody([][2]string{{"oauth_token", oauthToken}})
+	return p.spec.AuthorizeURL + sep + encodeFormBody([][2]string{{"oauth_token", oauthToken}}), nil
 }
 
 // RequestToken executes Step 1 of OAuth 1.0a: obtains a temporary request token
@@ -281,6 +311,9 @@ func (p *OAuth1Provider) AuthorizationURL(oauthToken string) string {
 //
 // PHP equivalent: Laravel\Socialite\One\AbstractProvider::redirect().
 func (p *OAuth1Provider) RequestToken(ctx context.Context) (OAuth1Authorization, error) {
+	if err := p.validateAuthorizeURL(); err != nil {
+		return OAuth1Authorization{}, err
+	}
 	nonce, err := randomHex(16)
 	if err != nil {
 		return OAuth1Authorization{}, err
@@ -332,8 +365,13 @@ func (p *OAuth1Provider) RequestToken(ctx context.Context) (OAuth1Authorization,
 		return OAuth1Authorization{}, invalidTokenErr("OAuth 1.0a request_token response missing oauth_token_secret")
 	}
 
+	authURL, err := p.AuthorizationURL(token)
+	if err != nil {
+		tokenSecret.Clear()
+		return OAuth1Authorization{}, err
+	}
 	return OAuth1Authorization{
-		URL: p.AuthorizationURL(token),
+		URL: authURL,
 		RequestToken: OAuth1RequestToken{
 			Token:       token,
 			TokenSecret: tokenSecret,
@@ -539,7 +577,7 @@ func ParseTokenResponse(body []byte) (token string, secret Secret, confirmed boo
 	}
 	seen := make(map[string]struct{})
 	count := 0
-	for _, pair := range bytes.Split(body, []byte{'&'}) {
+	for pair := range bytes.SplitSeq(body, []byte{'&'}) {
 		if len(pair) == 0 {
 			continue
 		}

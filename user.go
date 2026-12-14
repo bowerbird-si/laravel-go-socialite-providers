@@ -209,7 +209,7 @@ func (c ProviderCredentials) Clone() ProviderCredentials {
 
 // String returns a redacted representation of c.
 func (c ProviderCredentials) String() string {
-	return fmt.Sprintf("ProviderCredentials{ClientID:%q, ClientSecret:%s, RedirectURI:%q}", c.clientID, redactedMarker, c.redirectURI)
+	return fmt.Sprintf("ProviderCredentials{ClientID:%q, ClientSecret:%s, RedirectURI:%q}", c.clientID, redactedMarker, redactURLForDiag(c.redirectURI))
 }
 
 // GoString returns a redacted representation of c.
@@ -223,11 +223,11 @@ func (c ProviderCredentials) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("client_id", c.clientID),
 		slog.String("client_secret", redactedMarker),
-		slog.String("redirect_uri", c.redirectURI),
+		slog.String("redirect_uri", redactURLForDiag(c.redirectURI)),
 	)
 }
 
-// MarshalJSON encodes c with ClientSecret redacted.
+// MarshalJSON encodes c with ClientSecret redacted and RedirectURI stripped of userinfo/query.
 func (c ProviderCredentials) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		ClientID     string `json:"client_id"`
@@ -236,7 +236,7 @@ func (c ProviderCredentials) MarshalJSON() ([]byte, error) {
 	}{
 		ClientID:     c.clientID,
 		ClientSecret: redactedMarker,
-		RedirectURI:  c.redirectURI,
+		RedirectURI:  redactURLForDiag(c.redirectURI),
 	})
 }
 
@@ -253,9 +253,9 @@ type OAuth2Authorization struct {
 	PKCEVerifier Secret
 }
 
-// String redacts State, PKCEVerifier, and every query value of URL (which repeats state).
+// String redacts State, PKCEVerifier, and strips userinfo/query/fragment from URL.
 func (a OAuth2Authorization) String() string {
-	return fmt.Sprintf("OAuth2Authorization{URL:%q, State:%s, PKCEVerifier:%s}", redactURLQuery(a.URL), redactedMarker, redactedMarker)
+	return fmt.Sprintf("OAuth2Authorization{URL:%q, State:%s, PKCEVerifier:%s}", redactURLForDiag(a.URL), redactedMarker, redactedMarker)
 }
 
 // GoString returns a redacted representation of a.
@@ -267,7 +267,7 @@ func (a OAuth2Authorization) Format(w fmt.State, _ rune) { _, _ = io.WriteString
 // LogValue returns a redacted slog representation of a.
 func (a OAuth2Authorization) LogValue() slog.Value {
 	return slog.GroupValue(
-		slog.String("url", redactURLQuery(a.URL)),
+		slog.String("url", redactURLForDiag(a.URL)),
 		slog.String("state", redactedMarker),
 		slog.String("pkce_verifier", redactedMarker),
 	)
@@ -280,7 +280,7 @@ func (a OAuth2Authorization) MarshalJSON() ([]byte, error) {
 		State        string `json:"state"`
 		PKCEVerifier string `json:"pkce_verifier"`
 	}{
-		URL:          redactURLQuery(a.URL),
+		URL:          redactURLForDiag(a.URL),
 		State:        redactedMarker,
 		PKCEVerifier: redactedMarker,
 	})
@@ -394,9 +394,9 @@ type OAuth1Authorization struct {
 	RequestToken OAuth1RequestToken
 }
 
-// String redacts the query of URL and RequestToken.
+// String redacts URL userinfo/query/fragment and RequestToken.
 func (a OAuth1Authorization) String() string {
-	return fmt.Sprintf("OAuth1Authorization{URL:%q, RequestToken:%s}", redactURLQuery(a.URL), a.RequestToken.String())
+	return fmt.Sprintf("OAuth1Authorization{URL:%q, RequestToken:%s}", redactURLForDiag(a.URL), a.RequestToken.String())
 }
 
 // GoString returns a redacted representation of a.
@@ -408,7 +408,7 @@ func (a OAuth1Authorization) Format(w fmt.State, _ rune) { _, _ = io.WriteString
 // LogValue returns a redacted slog representation of a.
 func (a OAuth1Authorization) LogValue() slog.Value {
 	return slog.GroupValue(
-		slog.String("url", redactURLQuery(a.URL)),
+		slog.String("url", redactURLForDiag(a.URL)),
 		slog.Any("request_token", a.RequestToken),
 	)
 }
@@ -419,7 +419,7 @@ func (a OAuth1Authorization) MarshalJSON() ([]byte, error) {
 		URL          string             `json:"url"`
 		RequestToken OAuth1RequestToken `json:"request_token"`
 	}{
-		URL:          redactURLQuery(a.URL),
+		URL:          redactURLForDiag(a.URL),
 		RequestToken: a.RequestToken,
 	})
 }
@@ -515,10 +515,10 @@ func (c DriverConfig) Clone() DriverConfig {
 	}
 }
 
-// String redacts ClientSecret and prints only sorted OptionKeys rather than option values.
+// String redacts ClientSecret, RedirectURI userinfo/query, and prints only sorted OptionKeys.
 func (c DriverConfig) String() string {
 	return fmt.Sprintf("DriverConfig{ClientID:%q, ClientSecret:%s, RedirectURI:%q, OptionKeys:%v, Scopes:%v}",
-		c.ClientID, redactedMarker, c.RedirectURI, sortedMapKeys(c.Options), c.Scopes)
+		c.ClientID, redactedMarker, redactURLForDiag(c.RedirectURI), sortedMapKeys(c.Options), c.Scopes)
 }
 
 // GoString returns a redacted representation of c.
@@ -532,13 +532,13 @@ func (c DriverConfig) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("client_id", c.ClientID),
 		slog.String("client_secret", redactedMarker),
-		slog.String("redirect_uri", c.RedirectURI),
+		slog.String("redirect_uri", redactURLForDiag(c.RedirectURI)),
 		slog.Any("option_keys", sortedMapKeys(c.Options)),
 		slog.Any("scopes", c.Scopes),
 	)
 }
 
-// MarshalJSON encodes c with ClientSecret redacted and Options replaced by sorted option_keys.
+// MarshalJSON encodes c with ClientSecret redacted, RedirectURI stripped of userinfo/query, and Options replaced by sorted option_keys.
 func (c DriverConfig) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		ClientID     string   `json:"client_id"`
@@ -549,7 +549,7 @@ func (c DriverConfig) MarshalJSON() ([]byte, error) {
 	}{
 		ClientID:     c.ClientID,
 		ClientSecret: redactedMarker,
-		RedirectURI:  c.RedirectURI,
+		RedirectURI:  redactURLForDiag(c.RedirectURI),
 		OptionKeys:   sortedMapKeys(c.Options),
 		Scopes:       c.Scopes,
 	})

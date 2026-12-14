@@ -5,11 +5,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	sp "github.com/bowerbird-si/laravel-go-socialite-providers"
 )
@@ -247,5 +250,212 @@ func TestEmptyUserIdentifiersAreRejected(t *testing.T) {
 		if _, err := google.MapRawUser(map[string]any{"sub": badID}); !errors.Is(err, sp.ErrInvalidUserResponse) {
 			t.Fatalf("expected ErrInvalidUserResponse for empty id %q, got %v", badID, err)
 		}
+	}
+}
+
+type failingReader struct{ err error }
+
+func (f failingReader) Read([]byte) (int, error) { return 0, f.err }
+func (failingReader) Close() error               { return nil }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTransportErrorsNeverLeakMalformedLocationOrHeadersOrBodyError(t *testing.T) {
+	serveRaw := func(rawResp string) string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					buf := make([]byte, 1024)
+					_, _ = c.Read(buf)
+					_, _ = io.WriteString(c, rawResp)
+				}(conn)
+			}
+		}()
+		return "http://" + ln.Addr().String()
+	}
+
+	// 1. Malformed redirect Location echoing a token (parsed by Go net/http before CheckRedirect).
+	const locMarker = "SECRET-LOCATION-TOKEN-111"
+	locURL := serveRaw("HTTP/1.1 302 Found\r\nLocation: http://[::1:" + locMarker + "\r\nContent-Length: 0\r\n\r\n")
+	tr := &sp.HTTPTransport{AllowInsecureHTTPForTesting: true}
+	_, err := tr.Send(context.Background(), sp.NewGetRequest(locURL+"/redirect"))
+	if !errors.Is(err, sp.ErrTransport) {
+		t.Fatalf("expected ErrTransport on malformed Location, got %v", err)
+	}
+	if strings.Contains(err.Error(), locMarker) {
+		t.Fatalf("transport error leaked malformed Location marker: %s", err.Error())
+	}
+
+	// 2. Malformed HTTP status/header line echoing a secret.
+	const hdrMarker = "SECRET-HEADER-TOKEN-222"
+	hdrURL := serveRaw("MALFORMED-" + hdrMarker + "\r\n\r\n")
+	_, err = tr.Send(context.Background(), sp.NewGetRequest(hdrURL+"/badhdr"))
+	if !errors.Is(err, sp.ErrTransport) {
+		t.Fatalf("expected ErrTransport on malformed header, got %v", err)
+	}
+	if strings.Contains(err.Error(), hdrMarker) {
+		t.Fatalf("transport error leaked malformed header marker: %s", err.Error())
+	}
+
+	// 3. Body read error echoing a secret.
+	const bodyMarker = "SECRET-BODY-ERR-333"
+	bodyTr := &sp.HTTPTransport{
+		RoundTripper: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 200,
+				Body:       failingReader{err: errors.New("read failed near " + bodyMarker)},
+			}, nil
+		}),
+	}
+	_, err = bodyTr.Send(context.Background(), sp.NewGetRequest("https://idp.example.test/token"))
+	if !errors.Is(err, sp.ErrTransport) {
+		t.Fatalf("expected ErrTransport on body read error, got %v", err)
+	}
+	if strings.Contains(err.Error(), bodyMarker) {
+		t.Fatalf("transport error leaked body read marker: %s", err.Error())
+	}
+
+	// 4. Context cancellation and deadline preservation.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = bodyTr.Send(cancelCtx, sp.NewGetRequest("https://idp.example.test/token"))
+	if !errors.Is(err, sp.ErrTransport) {
+		t.Fatalf("expected ErrTransport on canceled ctx, got %v", err)
+	}
+	deadlineTr := &sp.HTTPTransport{
+		RoundTripper: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}),
+	}
+	_, err = deadlineTr.Send(context.Background(), sp.NewGetRequest("https://idp.example.test/token"))
+	if !errors.Is(err, sp.ErrTransport) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected ErrTransport wrapping context.DeadlineExceeded, got %v", err)
+	}
+	cancelTr := &sp.HTTPTransport{
+		RoundTripper: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return nil, context.Canceled
+		}),
+	}
+	_, err = cancelTr.Send(context.Background(), sp.NewGetRequest("https://idp.example.test/token"))
+	if !errors.Is(err, sp.ErrTransport) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ErrTransport wrapping context.Canceled, got %v", err)
+	}
+	_ = time.Second
+}
+
+func TestBrowserAuthorizationURLsAndRedirectURIEnforceHTTPSAndLoopback(t *testing.T) {
+	creds, err := sp.NewProviderCredentials("id", "sec", "https://app.example.test/cb")
+	if err != nil {
+		t.Fatalf("creds: %v", err)
+	}
+
+	// Custom OAuth 2.0 AuthURL must be HTTPS (and no userinfo/fragment).
+	for _, badAuth := range []string{
+		"http://idp.example.test/authorize",
+		"https://u:p@idp.example.test/authorize",
+		"https://idp.example.test/authorize#frag",
+		"javascript:alert(1)",
+	} {
+		spec := sp.StandardOAuth2Spec("custom", badAuth, "https://idp.example.test/token", "https://idp.example.test/user")
+		p := sp.NewOAuth2Provider(creds, spec)
+		if _, err := p.AuthorizationRequest(); !errors.Is(err, sp.ErrInvalidURL) {
+			t.Fatalf("expected ErrInvalidURL for OAuth2 auth_url %q, got %v", badAuth, err)
+		}
+	}
+
+	// OAuth 1.0a AuthorizeURL must be HTTPS (and no userinfo/fragment/oauth_token collision).
+	noIO := sp.TransportFunc(func(context.Context, sp.HTTPRequest) (sp.HTTPResponse, error) {
+		t.Fatalf("unexpected network I/O for invalid OAuth1 authorize_url")
+		return sp.HTTPResponse{}, nil
+	})
+	for _, badAuth1 := range []string{
+		"http://api.twitter.com/oauth/authenticate",
+		"https://u:p@api.twitter.com/oauth/authenticate",
+		"https://api.twitter.com/oauth/authenticate#frag",
+		"https://api.twitter.com/oauth/authenticate?oauth_token=fixed",
+		"https://api.twitter.com/oauth/authenticate?oauth.token=fixed",
+	} {
+		spec := sp.OAuth1Spec{
+			Name:            "custom1",
+			RequestTokenURL: "https://api.twitter.com/oauth/request_token",
+			AuthorizeURL:    badAuth1,
+			AccessTokenURL:  "https://api.twitter.com/oauth/access_token",
+			UserDetailsURL:  "https://api.twitter.com/1.1/account/verify_credentials.json",
+		}
+		p := sp.NewOAuth1Provider(creds, spec).WithTransport(noIO)
+		if _, err := p.AuthorizationURL("temp-tok"); !errors.Is(err, sp.ErrInvalidURL) {
+			t.Fatalf("expected ErrInvalidURL for OAuth1 authorize_url %q, got %v", badAuth1, err)
+		}
+		if _, err := p.RequestToken(context.Background()); !errors.Is(err, sp.ErrInvalidURL) {
+			t.Fatalf("expected ErrInvalidURL from RequestToken for OAuth1 authorize_url %q, got %v", badAuth1, err)
+		}
+	}
+
+	// Non-loopback HTTP redirect_uri must be rejected; explicit loopback HTTP is allowed.
+	if _, err := sp.ValidateRedirectURI("http://app.example.test/callback"); !errors.Is(err, sp.ErrInvalidURL) {
+		t.Fatalf("expected ErrInvalidURL for non-loopback http redirect_uri, got %v", err)
+	}
+	for _, loopback := range []string{
+		"http://localhost:8080/callback",
+		"http://127.0.0.1:8080/callback",
+		"http://[::1]:8080/callback",
+	} {
+		if _, err := sp.ValidateRedirectURI(loopback); err != nil {
+			t.Fatalf("expected loopback redirect_uri %q to be allowed, got %v", loopback, err)
+		}
+	}
+}
+
+func TestReservedParameterAliasesAndDeterministicPKCERequirement(t *testing.T) {
+	creds, _ := sp.NewProviderCredentials("id", "sec", "https://app.example.test/cb")
+	google, _ := sp.NewGoogle(creds).Build()
+
+	// PHP form-variable aliases (dots, spaces, brackets) must be rejected.
+	for _, alias := range []string{
+		"redirect.uri",
+		"redirect uri",
+		"state[0]",
+		"code_challenge[0]",
+		"code.verifier",
+		"grant_type[a]",
+		"foo.bar",
+		"foo[bar]",
+		"foo bar",
+	} {
+		if _, err := google.WithParam(alias, "evil"); !errors.Is(err, sp.ErrReservedParameter) {
+			t.Fatalf("expected ErrReservedParameter for %q, got %v", alias, err)
+		}
+	}
+
+	// Case-insensitive replacement of non-reserved field (SCOPE replaces scope without duplicating).
+	googleScope, err := google.WithParam("SCOPE", "email")
+	if err != nil {
+		t.Fatalf("WithParam(SCOPE): %v", err)
+	}
+	authURL, err := googleScope.AuthorizationURLWithState("st-1", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+	if err != nil {
+		t.Fatalf("AuthorizationURLWithState: %v", err)
+	}
+	parsed, _ := url.Parse(authURL)
+	if len(parsed.Query()["scope"]) != 0 || len(parsed.Query()["SCOPE"]) != 1 {
+		t.Fatalf("expected case-insensitive replacement without duplication, got query %v", parsed.Query())
+	}
+
+	// AuthorizationURLWithState requires non-empty PKCE verifier when PKCE is enabled.
+	if _, err := google.AuthorizationURLWithState("st-1", ""); !errors.Is(err, sp.ErrMissingPKCEVerifier) {
+		t.Fatalf("expected ErrMissingPKCEVerifier when PKCE enabled and verifier empty, got %v", err)
 	}
 }

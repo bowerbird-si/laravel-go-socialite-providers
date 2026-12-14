@@ -76,8 +76,11 @@ func FuzzProviderPayloads(f *testing.F) {
 		mgr := sp.NewManagerWithTransport(tr)
 		cfg := sp.NewDriverConfig("fuzz-client", clientSecret, "https://app.example.test/cb").
 			WithOption("base_url", "https://dev-123.okta.com")
-		if !mgr.HasDriver(driver) || driver == "twitter" {
+		normalized := strings.ToLower(strings.TrimSpace(driver))
+		if !mgr.HasDriver(normalized) || normalized == "twitter" {
 			driver = "google"
+		} else {
+			driver = normalized
 		}
 		mgr.Configure(driver, cfg)
 		p, err := mgr.OAuth2(driver)
@@ -128,6 +131,19 @@ func FuzzURLsAndCallbacks(f *testing.F) {
 		if p, err := sp.NewGitLab(creds).InstanceURI(baseURL).Build(); err == nil {
 			if !strings.HasPrefix(p.TokenURL(), "https://") {
 				t.Fatalf("gitlab accepted non-https token URL: %s", p.TokenURL())
+			}
+		}
+
+		// Fuzz custom OAuth2Spec AuthURL directly.
+		customSpec := sp.StandardOAuth2Spec("custom", baseURL, "https://idp.example.test/token", "https://idp.example.test/user")
+		customProv := sp.NewOAuth2Provider(creds, customSpec)
+		if authURL, err := customProv.AuthorizationURLWithState("fixed-state", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"); err == nil {
+			if !strings.HasPrefix(strings.ToLower(authURL), "https://") {
+				t.Fatalf("custom auth_url accepted non-https URL: %s", authURL)
+			}
+			parsed, perr := url.Parse(authURL)
+			if perr != nil || parsed.User != nil || parsed.Fragment != "" {
+				t.Fatalf("custom auth_url produced unsafe URL %q (err=%v)", authURL, perr)
 			}
 		}
 		google, _ := sp.NewGoogle(creds).WithTransport(sp.TransportFunc(func(_ context.Context, _ sp.HTTPRequest) (sp.HTTPResponse, error) {

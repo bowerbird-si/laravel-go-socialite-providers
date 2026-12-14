@@ -75,6 +75,10 @@ func (c *Config) Extend(name string, factory sp.DriverFactory) {
 
 // BuildManager builds a *socialiteproviders.Manager populated with every extension
 // and configured driver in c.
+//
+// Unlike Package.Register and BuildManagerForEnv, direct BuildManager calls do not
+// inspect APP_ENV; callers invoking BuildManager directly are responsible for
+// restricting test or insecure transports to test environments.
 func (c Config) BuildManager() (*sp.Manager, error) {
 	var manager *sp.Manager
 	if c.Transport != nil {
@@ -89,6 +93,15 @@ func (c Config) BuildManager() (*sp.Manager, error) {
 		manager.Configure(name, c.Drivers[name])
 	}
 	return manager, nil
+}
+
+// BuildManagerForEnv validates transport security policy for env (rejecting insecure
+// HTTP or marked test transports outside config.Testing) and builds a Manager.
+func (c Config) BuildManagerForEnv(env config.Environment) (*sp.Manager, error) {
+	if err := validateTransportForEnv(c.Transport, env); err != nil {
+		return nil, err
+	}
+	return c.BuildManager()
 }
 
 func (c Config) clone() Config {
@@ -108,10 +121,38 @@ func (c Config) clone() Config {
 	return out
 }
 
-// String returns a redacted representation listing only driver and extension names.
+func redactDiagURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	parsed, err := sp.ValidateRedirectURI(raw)
+	if err == nil {
+		return parsed.Scheme + "://" + parsed.Host + parsed.Path
+	}
+	// Even for unvalidated or credentialed URLs, never echo userinfo, query, or fragment.
+	withoutFrag, _, _ := strings.Cut(strings.TrimSpace(raw), "#")
+	withoutQuery, _, _ := strings.Cut(withoutFrag, "?")
+	scheme, rest, ok := strings.Cut(withoutQuery, "://")
+	if !ok || scheme == "" {
+		return redactedMarker
+	}
+	if at := strings.IndexByte(rest, '@'); at >= 0 {
+		slash := strings.IndexByte(rest, '/')
+		if slash < 0 || at < slash {
+			rest = rest[at+1:]
+		}
+	}
+	if rest == "" {
+		return redactedMarker
+	}
+	return strings.ToLower(scheme) + "://" + rest
+}
+
+// String returns a redacted representation listing only driver and extension names
+// and CallbackBaseURL stripped of userinfo, query, and fragment.
 func (c Config) String() string {
 	return fmt.Sprintf("laravelsocialite.Config{CallbackBaseURL:%q, Drivers:%v, Extensions:%v}",
-		c.CallbackBaseURL, sortedKeys(c.Drivers), sortedKeys(c.Extensions))
+		redactDiagURL(c.CallbackBaseURL), sortedKeys(c.Drivers), sortedKeys(c.Extensions))
 }
 
 // GoString returns a redacted representation of c.
@@ -123,7 +164,7 @@ func (c Config) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, c.String(
 // LogValue returns a redacted slog representation of c.
 func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
-		slog.String("callback_base_url", c.CallbackBaseURL),
+		slog.String("callback_base_url", redactDiagURL(c.CallbackBaseURL)),
 		slog.Any("drivers", sortedKeys(c.Drivers)),
 		slog.Any("extensions", sortedKeys(c.Extensions)),
 		slog.String("credentials", redactedMarker),
@@ -137,7 +178,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Drivers         []string `json:"drivers,omitempty"`
 		Extensions      []string `json:"extensions,omitempty"`
 	}{
-		CallbackBaseURL: c.CallbackBaseURL,
+		CallbackBaseURL: redactDiagURL(c.CallbackBaseURL),
 		Drivers:         sortedKeys(c.Drivers),
 		Extensions:      sortedKeys(c.Extensions),
 	})

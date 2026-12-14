@@ -31,24 +31,28 @@ text = "Register laravelsocialite.New() to load driver env variables, ignore PHP
 
 [[example]]
 title = "OAuth 2.0 login with PKCE and atomic session consumption"
-text = "Generate CSPRNG state and PKCE S256 verifier, consume both from the session before ExchangeCode, and reject callback replays."
+text = "Store driver, issuer, CSPRNG state, and PKCE verifier in one session record, consume it atomically before ExchangeCode, and pass the browser callback state separately."
 lang = "go"
 code = '''
 auth, err := google.AuthorizationRequest()
 if err != nil {
 	return err
 }
-session.Put("oauth_state", auth.State.Value())
-session.Put("oauth_verifier", auth.PKCEVerifier.Value())
+if err := flowStore.Put(sessionID, OAuthFlowRecord{
+	Driver:   "google",
+	Issuer:   "https://accounts.google.com",
+	State:    auth.State.Value(),
+	Verifier: auth.PKCEVerifier.Value(),
+}); err != nil {
+	return err
+}
 
-// On callback: atomically remove stored values before ExchangeCode.
-user, err := google.ExchangeCode(
-	ctx,
-	callbackCode,
-	callbackState,
-	session.Pull("oauth_state"),
-	session.Pull("oauth_verifier"),
-)
+// On callback: atomically consume the single flow record before ExchangeCode.
+rec, ok, err := flowStore.Take(sessionID)
+if err != nil || !ok || rec.Driver != "google" {
+	return sp.ErrStateMismatch
+}
+user, err := google.ExchangeCode(ctx, callbackCode, browserCallbackState, rec.State, rec.Verifier)
 '''
 
 [[example]]

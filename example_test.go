@@ -4,12 +4,42 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	sp "github.com/bowerbird-si/laravel-go-socialite-providers"
 )
 
+type oauthFlowRecord struct {
+	Driver   string
+	Issuer   string
+	State    string
+	Verifier string
+}
+
+// atomicFlowStore models an atomic server-side session store holding one login
+// transaction per session ID so concurrent callbacks cannot race or split state/verifier.
+type atomicFlowStore struct {
+	mu    sync.Mutex
+	flows map[string]oauthFlowRecord
+}
+
+func (s *atomicFlowStore) Put(sessionID string, rec oauthFlowRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flows[sessionID] = rec
+}
+
+func (s *atomicFlowStore) Take(sessionID string) (oauthFlowRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.flows[sessionID]
+	delete(s.flows, sessionID)
+	return rec, ok
+}
+
 // Example runs a complete Google sign-in with CSRF state and PKCE S256 against an
-// offline stub transport, demonstrating atomic session consumption and replay rejection.
+// offline stub transport, demonstrating single-record atomic session consumption
+// and replay rejection.
 func Example() {
 	stub := sp.TransportFunc(func(_ context.Context, req sp.HTTPRequest) (sp.HTTPResponse, error) {
 		switch req.URL {
@@ -40,36 +70,42 @@ func Example() {
 		return
 	}
 
-	// 1. Redirect route: store state and PKCE verifier in an atomic server-side session.
+	store := &atomicFlowStore{flows: make(map[string]oauthFlowRecord)}
+	const sessionID = "sess-1"
+
+	// 1. Redirect route: store state, verifier, driver, and issuer in one atomic record.
 	auth, err := google.AuthorizationRequest()
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
-	session := map[string]string{
-		"oauth_state":    auth.State.Value(),
-		"oauth_verifier": auth.PKCEVerifier.Value(),
+	store.Put(sessionID, oauthFlowRecord{
+		Driver:   "google",
+		Issuer:   "https://accounts.google.com",
+		State:    auth.State.Value(),
+		Verifier: auth.PKCEVerifier.Value(),
+	})
+
+	// 2. Callback route: atomically consume the record BEFORE ExchangeCode.
+	handleCallback := func(sid, code, browserState string) (*sp.SocialUser, error) {
+		rec, ok := store.Take(sid)
+		if !ok || rec.Driver != "google" {
+			return nil, sp.ErrStateMismatch
+		}
+		return google.ExchangeCode(context.Background(), code, browserState, rec.State, rec.Verifier)
 	}
 
-	// 2. Callback route: remove stored values BEFORE calling ExchangeCode.
-	handleCallback := func(code, callbackState string) (*sp.SocialUser, error) {
-		expectedState := session["oauth_state"]
-		verifier := session["oauth_verifier"]
-		delete(session, "oauth_state")
-		delete(session, "oauth_verifier")
-		return google.ExchangeCode(context.Background(), code, callbackState, expectedState, verifier)
-	}
-
-	callbackState := auth.State.Value()
-	user, err := handleCallback("code-from-google", callbackState)
+	// The browser sends back the state query parameter from the redirect URL.
+	browserCallbackState := auth.State.Value()
+	user, err := handleCallback(sessionID, "code-from-google", browserCallbackState)
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
 	fmt.Printf("Signed in %s (%s, verified=%t)\n", user.Name, user.Email, user.EmailVerified != nil && *user.EmailVerified)
 
-	// 3. Replaying the same callback fails because state and verifier were already consumed.
-	_, replayErr := handleCallback("code-from-google", callbackState)
+	// 3. Replaying the same callback fails because Take already consumed the record.
+	_, replayErr := handleCallback(sessionID, "code-from-google", browserCallbackState)
 	fmt.Printf("Replay rejected: %t\n", errors.Is(replayErr, sp.ErrStateMismatch))
 
 	// Output:

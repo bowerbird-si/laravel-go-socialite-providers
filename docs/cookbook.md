@@ -1,12 +1,12 @@
 # Cookbook
 
-End-to-end recipes for OAuth 2.0 login flows, Twitter OAuth 1.0a, enterprise logout and token refresh, custom drivers, and offline testing.
+End-to-end recipes for atomic OAuth 2.0 login flows, Twitter OAuth 1.0a with session persistence, enterprise logout and token refresh, custom drivers, and offline testing.
 
-All Go recipes below are compile-checked and tested in [`laravelsocialite/cookbook_test.go`](../laravelsocialite/cookbook_test.go).
+All Go recipes below are compile-checked and tested (including concurrent callback races) in [`laravelsocialite/cookbook_test.go`](../laravelsocialite/cookbook_test.go).
 
-## Recipe 1: OAuth 2.0 redirect and atomic callback handler
+## Recipe 1: OAuth 2.0 redirect and atomic single-record callback handler
 
-**Goal:** Start a Google login with CSRF `state` and PKCE `S256`, consume the stored values atomically on callback, and reject replayed callbacks.
+**Goal:** Start a Google login with CSRF `state` and PKCE `S256`, store all transaction state in one session-bound record, consume it with a single atomic operation on callback, and reject concurrent or replayed callbacks.
 
 **Setup:** Register `laravelsocialite.New()` in `laravel.Options.Packages` with `GOOGLE_APP_ID`, `GOOGLE_APP_SECRET`, and `APP_URL`.
 
@@ -15,18 +15,25 @@ package handlers
 
 import (
 	"context"
-	"errors"
 
 	sp "github.com/bowerbird-si/laravel-go-socialite-providers"
 	"github.com/bowerbird-si/laravel-go-socialite-providers/laravelsocialite"
 )
 
-type SessionStore interface {
-	Put(key, value string)
-	Pull(key string) string // atomically read and delete
+type OAuthFlowRecord struct {
+	Driver   string
+	Issuer   string
+	State    string
+	Verifier string
 }
 
-func StartGoogleLogin(ctx context.Context, session SessionStore) (string, error) {
+// FlowStore persists one login transaction per session ID with atomic Put and Take.
+type FlowStore interface {
+	Put(sessionID string, rec OAuthFlowRecord) error
+	Take(sessionID string) (OAuthFlowRecord, bool, error) // atomic get-and-delete
+}
+
+func StartGoogleLogin(ctx context.Context, store FlowStore, sessionID string) (string, error) {
 	google, err := laravelsocialite.OAuth2From(ctx, "google")
 	if err != nil {
 		return "", err
@@ -35,38 +42,44 @@ func StartGoogleLogin(ctx context.Context, session SessionStore) (string, error)
 	if err != nil {
 		return "", err
 	}
-	session.Put("oauth_state", auth.State.Value())
-	session.Put("oauth_verifier", auth.PKCEVerifier.Value())
+	err = store.Put(sessionID, OAuthFlowRecord{
+		Driver:   "google",
+		Issuer:   "https://accounts.google.com",
+		State:    auth.State.Value(),
+		Verifier: auth.PKCEVerifier.Value(),
+	})
+	if err != nil {
+		return "", err
+	}
 	return auth.URL, nil
 }
 
-func FinishGoogleLogin(ctx context.Context, session SessionStore, code, callbackState string) (*sp.SocialUser, error) {
+func FinishGoogleLogin(ctx context.Context, store FlowStore, sessionID, code, browserCallbackState string) (*sp.SocialUser, error) {
 	google, err := laravelsocialite.OAuth2From(ctx, "google")
 	if err != nil {
 		return nil, err
 	}
-	// Consume both one-time values BEFORE ExchangeCode so failed callbacks cannot be replayed.
-	expectedState := session.Pull("oauth_state")
-	verifier := session.Pull("oauth_verifier")
-
-	user, err := google.ExchangeCode(ctx, code, callbackState, expectedState, verifier)
+	// Atomically remove the entire flow record BEFORE ExchangeCode so concurrent or
+	// replayed callbacks cannot split state/verifier or race.
+	rec, ok, err := store.Take(sessionID)
 	if err != nil {
-		if errors.Is(err, sp.ErrStateMismatch) {
-			return nil, err
-		}
 		return nil, err
 	}
-	return user, nil
+	if !ok || rec.Driver != "google" || rec.Issuer != "https://accounts.google.com" {
+		return nil, sp.ErrStateMismatch
+	}
+	return google.ExchangeCode(ctx, code, browserCallbackState, rec.State, rec.Verifier)
 }
 ```
 
 **How it works and pitfalls:**
-- `Pull` removes both values before `ExchangeCode` runs. A second call with the same callback URL sees empty `expectedState` and fails with `ErrStateMismatch` before any network request.
+- Storing `(Driver, Issuer, State, Verifier)` in a single record and consuming it with one atomic `Take` prevents concurrent callbacks from interleaving separate `state` and `verifier` reads.
+- Always pass the `state` query parameter returned by the browser (`browserCallbackState`) as the second argument to `ExchangeCode`, separate from `rec.State`.
 - Regenerate the HTTP session ID after `FinishGoogleLogin` succeeds to prevent session fixation.
 
-## Recipe 2: Three-legged Twitter OAuth 1.0a flow
+## Recipe 2: Three-legged Twitter OAuth 1.0a flow with session persistence
 
-**Goal:** Obtain a temporary request token, redirect to Twitter, and exchange the callback verifier for user credentials.
+**Goal:** Obtain a temporary request token, persist it in an encrypted server-side session store, redirect to Twitter, and exchange the callback verifier for user credentials.
 
 **Setup:** Configure `TWITTER_APP_ID`, `TWITTER_APP_SECRET`, and `APP_URL` (or `TWITTER_REDIRECT_URI`).
 
@@ -75,33 +88,78 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 
 	sp "github.com/bowerbird-si/laravel-go-socialite-providers"
 	"github.com/bowerbird-si/laravel-go-socialite-providers/laravelsocialite"
 )
 
-func StartTwitterLogin(ctx context.Context) (sp.OAuth1Authorization, error) {
-	twitter, err := laravelsocialite.OAuth1From(ctx, "twitter")
-	if err != nil {
-		return sp.OAuth1Authorization{}, err
-	}
-	// Verifies oauth_callback_confirmed=true before returning the redirect URL.
-	return twitter.RequestToken(ctx)
+// OAuth1SessionRecord is a plain DTO stored only in an encrypted server-side session store.
+// OAuth1RequestToken.MarshalJSON intentionally redacts both fields to protect logs.
+type OAuth1SessionRecord struct {
+	Driver      string `json:"driver"`
+	Token       string `json:"token"`
+	TokenSecret string `json:"token_secret"`
 }
 
-func FinishTwitterLogin(ctx context.Context, callbackToken, verifier string, stored sp.OAuth1RequestToken) (*sp.SocialUser, error) {
+type SessionBytesStore interface {
+	PutBytes(sessionID string, data []byte) error
+	TakeBytes(sessionID string) ([]byte, bool, error) // atomic get-and-delete
+}
+
+func StartTwitterLogin(ctx context.Context, store SessionBytesStore, sessionID string) (string, error) {
+	twitter, err := laravelsocialite.OAuth1From(ctx, "twitter")
+	if err != nil {
+		return "", err
+	}
+	auth, err := twitter.RequestToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer auth.RequestToken.Clear()
+
+	payload, err := json.Marshal(OAuth1SessionRecord{
+		Driver:      "twitter",
+		Token:       auth.RequestToken.Token,
+		TokenSecret: auth.RequestToken.TokenSecret.Value(),
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := store.PutBytes(sessionID, payload); err != nil {
+		return "", err
+	}
+	return auth.URL, nil
+}
+
+func FinishTwitterLogin(ctx context.Context, store SessionBytesStore, sessionID, callbackToken, verifier string) (*sp.SocialUser, error) {
 	twitter, err := laravelsocialite.OAuth1From(ctx, "twitter")
 	if err != nil {
 		return nil, err
 	}
-	// Remove stored from the server-side session first. UserFromCallback clears &stored on exit.
+	payload, ok, err := store.TakeBytes(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, sp.ErrStateMismatch
+	}
+	var rec OAuth1SessionRecord
+	if err := json.Unmarshal(payload, &rec); err != nil || rec.Driver != "twitter" {
+		return nil, sp.ErrStateMismatch
+	}
+	stored := sp.OAuth1RequestToken{
+		Token:       rec.Token,
+		TokenSecret: sp.NewSecret(rec.TokenSecret),
+	}
+	// UserFromCallback verifies callbackToken in constant time and clears &stored on return.
 	return twitter.UserFromCallback(ctx, callbackToken, verifier, &stored)
 }
 ```
 
 **How it works and pitfalls:**
+- Do not marshal `sp.OAuth1RequestToken` directly with `encoding/json` for persistence: its `MarshalJSON` deliberately writes `"[REDACTED]"` so accidental logging cannot leak secrets. Use a dedicated DTO inside a protected server-side session store and reconstruct `sp.OAuth1RequestToken` on callback.
 - Use `OAuth1From` (not `OAuth2From`) for Twitter; calling `OAuth2From(ctx, "twitter")` returns `*ProtocolMismatchError`.
-- `UserFromCallback` wipes `stored.Token` and `stored.TokenSecret` on both success and failure.
 
 ## Recipe 3: Enterprise Azure and Okta logout URLs and Okta token refresh
 
@@ -185,8 +243,7 @@ func SocialitePackage() laravel.Package {
 ```
 
 **How it works and pitfalls:**
-- `StandardOAuth2Spec` enables PKCE `S256` by default and uses a standard OIDC mapper (`sub`/`id`, `nickname`/`preferred_username`/`login`/`username`, `name`, `email`, `email_verified`, `picture`/`avatar_url`/`avatar`).
-- The default `HTTPTransport` validates `https://` on custom driver endpoints too.
+- `StandardOAuth2Spec` enables PKCE `S256` by default and validates `https://` on `AuthURL`, `TokenURL`, and `UserURL`.
 
 ## Recipe 5: Offline testing with a stub transport
 
@@ -216,7 +273,7 @@ func (StubTransport) IsSocialiteTestFake() bool { return true }
 ```
 
 **How it works and pitfalls:**
-- Any transport whose `IsSocialiteTestFake()` returns `true` (or whose `AllowsInsecureHTTP()` returns `true`) causes `laravelsocialite.Package.Register` to fail with `ErrInvalidConfig` unless `APP_ENV=testing`.
+- `laravelsocialite.Package.Register` and `Config.BuildManagerForEnv` reject any transport whose `IsSocialiteTestFake()` or `AllowsInsecureHTTP()` returns `true` unless `APP_ENV=testing`.
 
 ## Next steps
 

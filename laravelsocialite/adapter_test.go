@@ -97,7 +97,7 @@ func TestConfigLoadsEnvVariablesAndIgnoresFalseSentinels(t *testing.T) {
 	if err != nil {
 		t.Fatalf("google: %v", err)
 	}
-	authURL, err := google.AuthorizationURLWithState("st", "")
+	authURL, err := google.AuthorizationURLWithState("st", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
 	if err != nil {
 		t.Fatalf("google auth url: %v", err)
 	}
@@ -131,6 +131,29 @@ func TestConfigLoadsEnvVariablesAndIgnoresFalseSentinels(t *testing.T) {
 	}
 	if !strings.HasSuffix(profile.Avatar, ".jpg") {
 		t.Fatalf("expected .jpg when DISCORD_ALLOW_GIF_AVATARS=false, got %q", profile.Avatar)
+	}
+
+	// Non-boolean "false" sentinels (AZURE_TENANT=false, GITLAB_BASE_URI=false) must be ignored.
+	envFalseOpts := config.NewEnv(map[string]string{
+		"APP_URL":           "https://wiki.example.test",
+		"AZURE_APP_ID":      "az-id",
+		"AZURE_APP_SECRET":  "az-secret",
+		"AZURE_TENANT":      "false",
+		"GITLAB_APP_ID":     "gl-id",
+		"GITLAB_APP_SECRET": "gl-secret",
+		"GITLAB_BASE_URI":   "false",
+	})
+	mgrFalse, err := laravelsocialite.ConfigFromEnv(envFalseOpts).BuildManager()
+	if err != nil {
+		t.Fatalf("BuildManager (false opts): %v", err)
+	}
+	azDefault, err := mgrFalse.OAuth2("azure")
+	if err != nil || azDefault.TokenURL() != "https://login.microsoftonline.com/common/oauth2/v2.0/token" {
+		t.Fatalf("expected default azure tenant common when AZURE_TENANT=false, got %v err=%v", azDefault, err)
+	}
+	glDefault, err := mgrFalse.OAuth2("gitlab")
+	if err != nil || glDefault.TokenURL() != "https://gitlab.com/oauth/token" {
+		t.Fatalf("expected default gitlab.com when GITLAB_BASE_URI=false, got %v err=%v", glDefault, err)
 	}
 }
 
@@ -186,8 +209,9 @@ func TestServiceProviderRegistersManagerAndCustomExtensions(t *testing.T) {
 		t.Fatalf("unexpected user: %s", user)
 	}
 
-	// Verify ConfigFrom redacts secrets in all format/log/JSON outputs.
+	// Verify ConfigFrom redacts secrets and credentialed CallbackBaseURL in all format/log/JSON outputs.
 	cfgCopy := laravelsocialite.ConfigFrom(ctx)
+	cfgCopy.CallbackBaseURL = "https://u:callback-url-secret@wiki.example.test/base?token=callback-query-secret"
 	jsonBytes, err := json.Marshal(cfgCopy)
 	if err != nil {
 		t.Fatalf("json.Marshal(Config): %v", err)
@@ -199,8 +223,10 @@ func TestServiceProviderRegistersManagerAndCustomExtensions(t *testing.T) {
 		cfgCopy.LogValue().String(),
 		string(jsonBytes),
 	} {
-		if strings.Contains(out, "corp-secret-value") {
-			t.Fatalf("Config output leaked client secret: %s", out)
+		for _, forbidden := range []string{"corp-secret-value", "callback-url-secret", "callback-query-secret"} {
+			if strings.Contains(out, forbidden) {
+				t.Fatalf("Config output leaked %q: %s", forbidden, out)
+			}
 		}
 	}
 }
@@ -223,6 +249,16 @@ func TestTestTransportsAndInsecureHTTPRequireTestingEnv(t *testing.T) {
 	}))
 	if !errors.Is(err, sp.ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig for insecure HTTP in production, got %v", err)
+	}
+
+	// BuildManagerForEnv enforces the same APP_ENV=testing guard.
+	cfg := laravelsocialite.DefaultConfig()
+	cfg.Transport = mock
+	if _, err := cfg.BuildManagerForEnv(config.Production); !errors.Is(err, sp.ErrInvalidConfig) {
+		t.Fatalf("expected BuildManagerForEnv to reject test transport in production, got %v", err)
+	}
+	if _, err := cfg.BuildManagerForEnv(config.Testing); err != nil {
+		t.Fatalf("expected BuildManagerForEnv to allow test transport in testing, got %v", err)
 	}
 
 	// Nil package rejected by both Register and laravel.New.

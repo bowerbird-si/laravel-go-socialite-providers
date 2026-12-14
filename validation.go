@@ -1,15 +1,23 @@
 package socialiteproviders
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/url"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
-const maxErrorExcerptBytes = 256
+const (
+	maxErrorExcerptBytes = 256
+	maxCustomParamKeyLen = 128
+)
 
 var reservedOAuth2Params = map[string]struct{}{
 	"client_id":             {},
@@ -33,11 +41,21 @@ func hasASCIIControl(s string) bool {
 	return false
 }
 
-// CheckNotReservedParam rejects empty keys, keys with ASCII control characters,
-// and reserved OAuth 2.0 protocol parameters (case-insensitively).
+// CheckNotReservedParam enforces an unambiguous OAuth 2.0 extension parameter key
+// syntax (1..=128 ASCII characters from [A-Za-z0-9_-]) and rejects reserved OAuth 2.0
+// protocol parameters (case-insensitively).
+//
+// Forbidding dots, spaces, and bracket notation prevents form-variable aliasing on
+// identity providers using PHP-style parameter normalization.
 func CheckNotReservedParam(key string) error {
-	if key == "" || hasASCIIControl(key) {
+	if len(key) == 0 || len(key) > maxCustomParamKeyLen || hasASCIIControl(key) {
 		return reservedParamErr(sanitizeText(key, 64))
+	}
+	for i := 0; i < len(key); i++ {
+		b := key[i]
+		if !(isASCIIAlnum(b) || b == '_' || b == '-') {
+			return reservedParamErr(sanitizeText(key, 64))
+		}
 	}
 	if _, reserved := reservedOAuth2Params[strings.ToLower(key)]; reserved {
 		return reservedParamErr(key)
@@ -117,7 +135,7 @@ func ValidateBaseURL(raw, field string, allowHTTP bool) (*url.URL, error) {
 	return parsed, nil
 }
 
-// ValidateRequestURL validates an outbound HTTP request URL.
+// ValidateRequestURL validates an outbound HTTP or browser-facing authorization URL.
 // Allows query strings; forbids control characters, backslashes, userinfo, fragments,
 // missing hosts, and non-HTTPS schemes unless allowHTTP is true.
 func ValidateRequestURL(raw, field string, allowHTTP bool) (*url.URL, error) {
@@ -166,8 +184,19 @@ func ValidateRequestURL(raw, field string, allowHTTP bool) (*url.URL, error) {
 	return parsed, nil
 }
 
-// ValidateRedirectURI validates an OAuth redirect URI (http:// or https://,
-// no control characters, backslashes, userinfo, or fragments).
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ValidateRedirectURI validates an OAuth callback redirect URI.
+//
+// Enforces https:// by default; http:// is permitted only for explicit loopback
+// hosts (localhost, 127.0.0.1, or ::1) per RFC 9700 / RFC 8252. Rejects control
+// characters, backslashes, embedded userinfo, and fragments.
 func ValidateRedirectURI(raw string) (*url.URL, error) {
 	if hasASCIIControl(raw) {
 		return nil, invalidURLErr("redirect_uri", "redirect_uri must not contain control characters")
@@ -201,8 +230,12 @@ func ValidateRedirectURI(raw string) (*url.URL, error) {
 	if scheme != "https" && scheme != "http" {
 		return nil, invalidURLErr("redirect_uri", fmt.Sprintf("unsupported redirect_uri scheme %q", parsed.Scheme))
 	}
-	if parsed.Hostname() == "" {
+	host := parsed.Hostname()
+	if host == "" {
 		return nil, invalidURLErr("redirect_uri", "redirect_uri must include a host")
+	}
+	if scheme == "http" && !isLoopbackHost(host) {
+		return nil, invalidURLErr("redirect_uri", "redirect_uri must use https:// (http:// is permitted only for loopback hosts)")
 	}
 	if parsed.User != nil {
 		return nil, invalidURLErr("redirect_uri", "redirect_uri must not contain userinfo")
@@ -292,27 +325,98 @@ func sanitizeText(text string, maxBytes int) string {
 	return strings.TrimSpace(b.String())
 }
 
-// sanitizeTransportError converts a net/http error into a secret-free ErrTransport
-// without ever formatting the request URL, query parameters, headers, or body.
-func sanitizeTransportError(err error) error {
+// redactURLForDiag returns only scheme://host/path (omitting userinfo, query string,
+// and fragment) for safe diagnostic formatting and logging.
+func redactURLForDiag(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.Opaque != "" {
+		return redactedMarker
+	}
+	clean := url.URL{
+		Scheme: strings.ToLower(parsed.Scheme),
+		Host:   parsed.Host,
+		Path:   parsed.Path,
+	}
+	return clean.String()
+}
+
+func transportAllowsInsecureHTTP(t Transport) bool {
+	type reporter interface {
+		AllowsInsecureHTTP() bool
+	}
+	if r, ok := t.(reporter); ok {
+		return r.AllowsInsecureHTTP()
+	}
+	return false
+}
+
+// sanitizeTransportError converts a net/http or I/O error into a secret-free ErrTransport
+// using only locally defined error categories. It never copies inner error text (which can
+// quote request URLs, malformed redirect Location headers, or provider response lines),
+// while preserving context.Canceled and context.DeadlineExceeded matching via errors.Is.
+func sanitizeTransportError(err error, fallbackCategory string) error {
 	if err == nil {
 		return nil
 	}
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		if urlErr.Timeout() {
-			return transportErr("request timed out")
-		}
-		if urlErr.Err != nil {
-			// Strip the URL completely; classify the underlying cause safely.
-			inner := urlErr.Err
-			var nested *url.Error
-			for errors.As(inner, &nested) && nested.Err != nil {
-				inner = nested.Err
-			}
-			return transportErr(sanitizeText(inner.Error(), maxErrorExcerptBytes))
-		}
-		return transportErr("request failed")
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%w: request canceled: %w", ErrTransport, context.Canceled)
 	}
-	return transportErr(sanitizeText(err.Error(), maxErrorExcerptBytes))
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: request timed out: %w", ErrTransport, context.DeadlineExceeded)
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return transportErr("request timed out")
+	}
+
+	var (
+		tlsRecordErr     tls.RecordHeaderError
+		tlsCertVerifyErr *tls.CertificateVerificationError
+		tlsAlertErr      tls.AlertError
+		x509UnknownAuth  x509.UnknownAuthorityError
+		x509CertInvalid  x509.CertificateInvalidError
+		x509HostErr      x509.HostnameError
+		x509SysRootsErr  x509.SystemRootsError
+	)
+	if errors.As(err, &tlsRecordErr) ||
+		errors.As(err, &tlsCertVerifyErr) ||
+		errors.As(err, &tlsAlertErr) ||
+		errors.As(err, &x509UnknownAuth) ||
+		errors.As(err, &x509CertInvalid) ||
+		errors.As(err, &x509HostErr) ||
+		errors.As(err, &x509SysRootsErr) {
+		return transportErr("TLS handshake failed")
+	}
+
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return transportErr("DNS resolution failed")
+	}
+
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		switch opErr.Op {
+		case "dial":
+			return transportErr("connection failed")
+		case "read":
+			return transportErr("network read failed")
+		case "write":
+			return transportErr("network write failed")
+		default:
+			return transportErr("network operation failed")
+		}
+	}
+
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return transportErr("unexpected end of response")
+	}
+
+	if fallbackCategory == "" {
+		fallbackCategory = "request failed"
+	}
+	return transportErr(fallbackCategory)
 }

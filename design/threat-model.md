@@ -76,15 +76,17 @@ and its mitigation in this repository, the fuzz targets, and what remains the ap
 ### T3: Authorization parameter downgrade and duplication
 
 - **Attack:** overriding `state`, `redirect_uri`, `response_type`, or `code_challenge` via custom
-  parameters or duplicating query keys on custom authorization URLs.
-- **Mitigation:** `validation.go::CheckNotReservedParam` rejects `client_id`, `client_secret`,
-  `redirect_uri`, `response_type`, `state`, `code_challenge`, `code_challenge_method`, `code`,
-  `code_verifier`, and `grant_type` case-insensitively, plus empty keys and ASCII control characters.
-  `oauth2.go::buildAuthURL` replaces non-reserved keys in place (matching PHP `array_merge`),
-  applies provider overrides last, and rejects custom `AuthURL` fragments, reserved query keys,
-  duplicate query keys, or keys colliding with generated fields.
+  parameters, PHP-style parameter aliases (`redirect.uri`, `redirect uri`, `state[0]`), or
+  duplicating query keys on custom authorization URLs.
+- **Mitigation:** `validation.go::CheckNotReservedParam` enforces an unambiguous `[A-Za-z0-9_-]`
+  syntax (1 to 128 bytes) and rejects `client_id`, `client_secret`, `redirect_uri`, `response_type`,
+  `state`, `code_challenge`, `code_challenge_method`, `code`, `code_verifier`, and `grant_type`
+  case-insensitively. `oauth2.go::buildAuthURL` validates `AuthURL` as HTTPS (unless test HTTP is
+  enabled), replaces non-reserved keys case-insensitively in place, applies provider overrides last,
+  and rejects fragments, reserved keys, duplicate keys, or collisions with generated fields.
 - **Tests:** `drivers_and_security_test.go::TestSecurityStatePKCEReservedParamsAndURLValidation`,
   `hardening_test.go::TestCustomParametersReplaceWithoutDuplicatingAndValidateAuthURL`,
+  `hardening_test.go::TestReservedParameterAliasesAndDeterministicPKCERequirement`,
   `fuzz_test.go::FuzzURLsAndCallbacks`.
 
 ### T4: OAuth 1.0a (`twitter`) request token fixation and signing errors
@@ -125,42 +127,50 @@ and its mitigation in this repository, the fuzz targets, and what remains the ap
 
 ### T6: Transport attacks: plain HTTP, redirects, oversized or slow responses
 
-- **Attack:** sending credentials over plaintext HTTP, following 3xx redirects to attacker hosts,
-  decompression bombs, unbounded responses, or slowloris stalls.
+- **Attack:** sending credentials over plaintext HTTP, inheriting an insecure process-wide
+  `http.DefaultTransport`, following 3xx redirects to attacker hosts, decompression bombs,
+  unbounded responses, or slowloris stalls.
 - **Mitigation (`http.go::HTTPTransport`):**
-  - Validates `ValidateRequestURL` on every `Send` call (including custom drivers): `https://` only
-    unless `AllowInsecureHTTPForTesting` is set.
+  - Builds and reuses a package-owned `*http.Transport` with bounded connection pooling and explicit
+    `TLSClientConfig{MinVersion: tls.VersionTLS12, InsecureSkipVerify: false}` (never cloning
+    global `http.DefaultTransport`).
+  - Validates `ValidateRequestURL` on every `Send` call (including custom drivers) and on browser
+    authorization endpoints (`AuthURL`, `AuthorizeURL`): `https://` only unless
+    `AllowInsecureHTTPForTesting` is set. `ValidateRedirectURI` requires `https://` except for
+    explicit loopback hosts (`localhost`, `127.0.0.1`, `::1`).
   - `CheckRedirect` returns `http.ErrUseLastResponse` so 3xx responses are never followed and fail
     `EnsureSuccess` with `*HTTPStatusError`.
   - `DisableCompression: true` prevents automatic gzip decompression bombs.
-  - `TLSClientConfig` enforces `MinVersion: tls.VersionTLS12` with standard certificate verification.
   - Connect timeout (10 s default), request timeout (30 s default), early `Content-Length` check,
     and `io.LimitReader(resp.Body, limit+1)` cap at 1 MiB (`*ResponseTooLargeError`).
 - **Tests:** `drivers_and_security_test.go::TestHTTPTransportEnforcesHTTPSNoRedirectsBodyCapAndErrorSanitization`,
-  `hardening_test.go::TestTransportErrorsOmitRequestURL`.
+  `drivers_and_security_test.go::TestHTTPTransportIgnoresMutatedDefaultTransportAndReusesPool`,
+  `hardening_test.go::TestTransportErrorsOmitRequestURL`,
+  `hardening_test.go::TestBrowserAuthorizationURLsAndRedirectURIEnforceHTTPSAndLoopback`.
 
 ### T7: Secrets in logs, errors, and memory
 
-- **Attack:** leaking client secrets, tokens, `state`, verifiers, or raw provider data through
-  `fmt` verbs, `log/slog`, `encoding/json`, HTTP error excerpts, `*url.Error` messages, or JSON
-  syntax errors.
+- **Attack:** leaking client secrets, tokens, custom credential headers, `state`, verifiers, or raw
+  provider data through `fmt` verbs, `log/slog`, `encoding/json`, HTTP error excerpts, `*url.Error`
+  messages, malformed redirect `Location` headers parsed before `CheckRedirect`, or JSON errors.
 - **Mitigation:**
   - `Secret` redacts to `"[REDACTED]"` in `String`, `GoString`, `Format`, `MarshalText`,
     `MarshalJSON`, and `LogValue`, and provides `Clear()` to zero backing bytes.
-  - `HTTPRequest`, `HTTPResponse`, `SocialUser`, `MappedProfile`, `ProviderCredentials`,
-    `DriverConfig`, `OAuth2Authorization`, `OAuth2Token`, `OAuth1RequestToken`,
-    `OAuth1Authorization`, `OAuth2Provider`, `OAuth1Provider`, and `Manager` implement redacted
-    formatting/logging/JSON methods.
+  - `HTTPRequest` prints only header names (never header values), `redactURLForDiag` (`scheme://host/path`),
+    and form keys; `OAuth2Provider`, `OAuth1Provider`, `ProviderCredentials`, `DriverConfig`,
+    `OAuth2Authorization`, `OAuth1Authorization`, and `laravelsocialite.Config` strip userinfo,
+    queries, and fragments from all formatted URLs.
   - `HTTPResponse.EnsureSuccess` returns `*HTTPStatusError{StatusCode, Category}` with no provider
     response body.
-  - `sanitizeTransportError` strips `*url.Error.URL` before formatting.
+  - `sanitizeTransportError` maps errors strictly to fixed local categories (preserving
+    `context.Canceled` and `context.DeadlineExceeded`), never copying inner error strings.
   - `jsonErrorMessage` reports only syntax offset or generic category without quoting input bytes.
-  - Request/response and signing buffers are cleared via `clear(...)` on exit paths (best effort;
-    Go's runtime/GC and `net/http` internals may retain copies outside library control).
+  - Request/response and signing buffers are cleared via `clear(...)` on exit paths (best effort).
 - **Tests:** `drivers_and_security_test.go::TestDebugRedactionCoversAllSecretBearingTypes`,
   `hardening_test.go::TestTokenEndpointErrorsNeverEchoSecrets`,
   `hardening_test.go::TestUserinfoErrorsNeverEchoAccessToken`,
   `hardening_test.go::TestTransportErrorsOmitRequestURL`,
+  `hardening_test.go::TestTransportErrorsNeverLeakMalformedLocationOrHeadersOrBodyError`,
   `fuzz_test.go::FuzzProviderPayloads`.
 
 ### T8: Identity confusion and unverified email
@@ -207,13 +217,21 @@ Run a target with `go test -fuzz=FuzzOAuth1 -fuzztime=30s`.
 
 ## Out of scope: application responsibilities
 
-- **Atomic server-side session storage:** store `State`, `PKCEVerifier`, and `OAuth1RequestToken`
-  in a server-side session behind a `Secure`, `HttpOnly`, `SameSite=Lax` cookie, consume them
-  atomically before calling `ExchangeCode` or `UserFromCallback`, and regenerate the session ID
-  after login. Do not use stateless client-side cookies for one-time transaction state.
-- **Account linking:** key accounts on `(driver, user.ID)`. Link by email only when
-  `user.EmailVerified != nil && *user.EmailVerified` from a trusted provider. For Azure multi-tenant
-  apps, restrict `tenant` or check tenant claims; for Slack, combine team and user IDs.
+- **Atomic server-side session storage:** store `(driver, issuer/instance, state, pkce_verifier)`
+  (or `(driver, token, token_secret)` for OAuth 1.0a) as one record in an atomic server-side
+  session store behind a `Secure`, `HttpOnly`, `SameSite=Lax` cookie, and consume that entire
+  record atomically before calling `ExchangeCode` or `UserFromCallback`, whatever the outcome.
+  Regenerate the session ID after sign-in. Do not use stateless client-side cookies for one-time
+  transaction state.
+- **Account linking and multi-instance isolation:** key accounts on `(driver, issuer/instance,
+  user.ID)`, never on `(driver, user.ID)` alone when supporting multiple self-hosted GitLab or Okta
+  instances, and never on `email`. Bind the expected issuer/instance to the login transaction.
+  For Azure, `user.Raw` is the Graph `/me` response (which has no `tid` claim by default): pin
+  `AZURE_TENANT` for single-tenant apps, or verify `tid` from a validated OIDC ID token (via
+  `laravel-go-oidc`) for multi-tenant apps. For Slack, key on workspace/team ID and user ID
+  together. Even when `user.EmailVerified` is `*true`, a provider (such as Google for a third-party
+  domain mailbox) may assert verification for a reassigned mailbox; require authoritative mailbox
+  domain control or proof of the existing local account before auto-linking by email.
 - **Rate limiting:** rate-limit redirect and callback routes at the HTTP layer.
 - **ID tokens:** `UserFromToken` always treats its argument as an access token. Use an OpenID
   Connect library (such as `laravel-go-oidc`) when verifying JWT ID tokens.
