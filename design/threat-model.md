@@ -225,13 +225,16 @@ Run a target with `go test -fuzz=FuzzOAuth1 -fuzztime=30s`.
   transaction state.
 - **Account linking and multi-instance isolation:** key accounts on `(driver, issuer/instance,
   user.ID)`, never on `(driver, user.ID)` alone when supporting multiple self-hosted GitLab or Okta
-  instances, and never on `email`. Bind the expected issuer/instance to the login transaction.
-  For Azure, `user.Raw` is the Graph `/me` response (which has no `tid` claim by default): pin
-  `AZURE_TENANT` for single-tenant apps, or verify `tid` from a validated OIDC ID token (via
-  `laravel-go-oidc`) for multi-tenant apps. For Slack, key on workspace/team ID and user ID
-  together. Even when `user.EmailVerified` is `*true`, a provider (such as Google for a third-party
-  domain mailbox) may assert verification for a reassigned mailbox; require authoritative mailbox
-  domain control or proof of the existing local account before auto-linking by email.
+  instances, and never on `email`. Bind the expected issuer/instance to the login transaction; if a
+  shared callback handles multiple issuers, verify any returned `iss` parameter against the
+  transaction before code exchange or register distinct callback URIs per issuer (RFC 9700 §4.4.2).
+  For Azure, `user.Raw` is the Graph `/me` response (which has no `tid` claim by default) and
+  `ExchangeCode` does not return `id_token`: pin `AZURE_TENANT` for single-tenant apps, or perform
+  the code exchange and `tid` check with an OIDC client (such as `laravel-go-oidc`) for multi-tenant
+  apps. For Slack, key on workspace/team ID and user ID together. Even when `user.EmailVerified` is
+  `*true`, a provider (such as Google for a third-party domain mailbox) may assert verification for
+  a reassigned mailbox; require authoritative mailbox domain control or proof of the existing local
+  account before auto-linking by email.
 - **Rate limiting:** rate-limit redirect and callback routes at the HTTP layer.
 - **ID tokens:** `UserFromToken` always treats its argument as an access token. Use an OpenID
   Connect library (such as `laravel-go-oidc`) when verifying JWT ID tokens.

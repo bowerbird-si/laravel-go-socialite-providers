@@ -740,14 +740,16 @@ func TestDebugRedactionCoversAllSecretBearingTypes(t *testing.T) {
 	httpResp := sp.HTTPResponse{StatusCode: 200, Body: []byte(`{"access_token":"` + secretVal + `"}`)}
 	checkAllFormats("HTTPResponse", httpResp, secretVal)
 
-	// Verify OAuth2Provider and OAuth1Provider redact userinfo/query in configured endpoint URLs.
+	// Verify OAuth2Provider and OAuth1Provider redact userinfo/query in BOTH pointer and value forms.
 	oauth2Spec := sp.StandardOAuth2Spec(
 		"custom",
 		"https://u:"+secretVal+"@idp.example.test/auth?key="+optVal,
 		"https://u:"+tokSec+"@idp.example.test/token?secret="+verifVal,
 		"https://idp.example.test/user?token="+tokVal,
 	)
-	checkAllFormats("OAuth2Provider", sp.NewOAuth2Provider(creds, oauth2Spec), secretVal, optVal, tokSec, verifVal, tokVal)
+	p2 := sp.NewOAuth2Provider(creds, oauth2Spec)
+	checkAllFormats("*OAuth2Provider", p2, secretVal, optVal, tokSec, verifVal, tokVal)
+	checkAllFormats("OAuth2Provider", *p2, secretVal, optVal, tokSec, verifVal, tokVal)
 
 	oauth1Spec := sp.OAuth1Spec{
 		Name:            "custom1",
@@ -756,7 +758,14 @@ func TestDebugRedactionCoversAllSecretBearingTypes(t *testing.T) {
 		AccessTokenURL:  "https://idp.example.test/acc?s=" + tokSec,
 		UserDetailsURL:  "https://idp.example.test/me?v=" + verifVal,
 	}
-	checkAllFormats("OAuth1Provider", sp.NewOAuth1Provider(creds, oauth1Spec), secretVal, optVal, tokSec, verifVal, tokVal)
+	p1 := sp.NewOAuth1Provider(creds, oauth1Spec)
+	checkAllFormats("*OAuth1Provider", p1, secretVal, optVal, tokSec, verifVal, tokVal)
+	checkAllFormats("OAuth1Provider", *p1, secretVal, optVal, tokSec, verifVal, tokVal)
+
+	// Nil provider pointers must also format cleanly without panicking.
+	var nilP2 *sp.OAuth2Provider
+	var nilP1 *sp.OAuth1Provider
+	_ = fmt.Sprintf("%v %+v %#v %v %+v %#v", nilP2, nilP2, nilP2, nilP1, nilP1, nilP1)
 }
 
 func TestHTTPTransportIgnoresMutatedDefaultTransportAndReusesPool(t *testing.T) {
@@ -782,6 +791,66 @@ func TestHTTPTransportIgnoresMutatedDefaultTransportAndReusesPool(t *testing.T) 
 	}
 	if !strings.Contains(err.Error(), "TLS handshake failed") {
 		t.Fatalf("expected TLS handshake failed category, got %q", err.Error())
+	}
+
+	// Verify keep-alive connection pool reuse across sequential requests.
+	var remoteAddrs []string
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteAddrs = append(remoteAddrs, r.RemoteAddr)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer plainSrv.Close()
+
+	trReuse := sp.NewHTTPTransport()
+	trReuse.AllowInsecureHTTPForTesting = true
+	for i := 0; i < 2; i++ {
+		if _, err := trReuse.Send(context.Background(), sp.NewGetRequest(plainSrv.URL)); err != nil {
+			t.Fatalf("request %d failed: %v", i, err)
+		}
+	}
+	if len(remoteAddrs) != 2 || remoteAddrs[0] != remoteAddrs[1] {
+		t.Fatalf("expected pooled keep-alive connection reuse, observed remote addrs %v", remoteAddrs)
+	}
+
+	// Verify two default Managers own independent HTTPTransport instances: mutating the
+	// transport handed to an extension factory on mgr1 MUST NOT affect mgr2.
+	mgr1 := sp.NewManager()
+	mgr2 := sp.NewManager()
+	var mgr1Tr, mgr2Tr *sp.HTTPTransport
+	mgr1.Extend("ext", func(cfg sp.DriverConfig, tr sp.Transport) (sp.Driver, error) {
+		ht := tr.(*sp.HTTPTransport)
+		ht.AllowInsecureHTTPForTesting = true
+		ht.RoundTripper = plainSrv.Client().Transport
+		mgr1Tr = ht
+		creds, err := cfg.Credentials("ext")
+		if err != nil {
+			return sp.Driver{}, err
+		}
+		return sp.OAuth2Driver(sp.NewOAuth2ProviderWithTransport(creds, sp.StandardOAuth2Spec("ext", "https://a.test/auth", "https://a.test/tok", "https://a.test/u"), tr)), nil
+	})
+	mgr2.Extend("ext", func(cfg sp.DriverConfig, tr sp.Transport) (sp.Driver, error) {
+		mgr2Tr = tr.(*sp.HTTPTransport)
+		creds, err := cfg.Credentials("ext")
+		if err != nil {
+			return sp.Driver{}, err
+		}
+		return sp.OAuth2Driver(sp.NewOAuth2ProviderWithTransport(creds, sp.StandardOAuth2Spec("ext", "https://a.test/auth", "https://a.test/tok", "https://a.test/u"), tr)), nil
+	})
+	dc := sp.NewDriverConfig("cid", "csec", "https://app.example.test/cb")
+	mgr1.Configure("ext", dc)
+	mgr2.Configure("ext", dc)
+	if _, err := mgr1.Driver("ext"); err != nil {
+		t.Fatalf("mgr1.Driver: %v", err)
+	}
+	if _, err := mgr2.Driver("ext"); err != nil {
+		t.Fatalf("mgr2.Driver: %v", err)
+	}
+	if mgr1Tr == mgr2Tr {
+		t.Fatalf("expected distinct *HTTPTransport pointers per Manager")
+	}
+	if mgr2Tr.AllowsInsecureHTTP() || mgr2Tr.RoundTripper != nil {
+		t.Fatalf("mutating mgr1 transport leaked into mgr2: insecure=%v rt=%v", mgr2Tr.AllowsInsecureHTTP(), mgr2Tr.RoundTripper)
 	}
 }
 

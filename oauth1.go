@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -224,10 +225,7 @@ func (p *OAuth1Provider) WithTransport(transport Transport) *OAuth1Provider {
 }
 
 // String returns a redacted representation of p with endpoint userinfo/query stripped.
-func (p *OAuth1Provider) String() string {
-	if p == nil {
-		return "OAuth1Provider{<nil>}"
-	}
+func (p OAuth1Provider) String() string {
 	return fmt.Sprintf("OAuth1Provider{Name:%q, Credentials:%s, RequestTokenURL:%q, AuthorizeURL:%q, AccessTokenURL:%q, UserDetailsURL:%q}",
 		p.spec.Name, p.credentials.String(),
 		redactURLForDiag(p.spec.RequestTokenURL), redactURLForDiag(p.spec.AuthorizeURL),
@@ -235,16 +233,13 @@ func (p *OAuth1Provider) String() string {
 }
 
 // GoString returns a redacted representation of p.
-func (p *OAuth1Provider) GoString() string { return p.String() }
+func (p OAuth1Provider) GoString() string { return p.String() }
 
 // Format writes the redacted representation for every format verb.
-func (p *OAuth1Provider) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, p.String()) }
+func (p OAuth1Provider) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, p.String()) }
 
 // LogValue returns a redacted slog representation of p.
-func (p *OAuth1Provider) LogValue() slog.Value {
-	if p == nil {
-		return slog.StringValue("OAuth1Provider{<nil>}")
-	}
+func (p OAuth1Provider) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("name", p.spec.Name),
 		slog.Any("credentials", p.credentials),
@@ -253,6 +248,25 @@ func (p *OAuth1Provider) LogValue() slog.Value {
 		slog.String("access_token_url", redactURLForDiag(p.spec.AccessTokenURL)),
 		slog.String("user_details_url", redactURLForDiag(p.spec.UserDetailsURL)),
 	)
+}
+
+// MarshalJSON encodes only redacted provider metadata.
+func (p OAuth1Provider) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Name            string              `json:"name"`
+		Credentials     ProviderCredentials `json:"credentials"`
+		RequestTokenURL string              `json:"request_token_url"`
+		AuthorizeURL    string              `json:"authorize_url"`
+		AccessTokenURL  string              `json:"access_token_url"`
+		UserDetailsURL  string              `json:"user_details_url"`
+	}{
+		Name:            p.spec.Name,
+		Credentials:     p.credentials,
+		RequestTokenURL: redactURLForDiag(p.spec.RequestTokenURL),
+		AuthorizeURL:    redactURLForDiag(p.spec.AuthorizeURL),
+		AccessTokenURL:  redactURLForDiag(p.spec.AccessTokenURL),
+		UserDetailsURL:  redactURLForDiag(p.spec.UserDetailsURL),
+	})
 }
 
 // Name returns the canonical driver name.
@@ -267,12 +281,15 @@ func (p *OAuth1Provider) AccessTokenURL() string { return p.spec.AccessTokenURL 
 // UserDetailsURL returns the user details endpoint URL.
 func (p *OAuth1Provider) UserDetailsURL() string { return p.spec.UserDetailsURL }
 
-func (p *OAuth1Provider) validateAuthorizeURL() error {
+func (p *OAuth1Provider) validateAuthorizeURL() (*url.URL, error) {
 	parsed, err := ValidateRequestURL(p.spec.AuthorizeURL, "authorize_url", transportAllowsInsecureHTTP(p.transport))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if parsed.RawQuery != "" {
+		if strings.ContainsRune(parsed.RawQuery, ';') {
+			return nil, invalidURLErr("authorize_url", "authorize URL query must not contain unescaped semicolons")
+		}
 		for _, pair := range strings.Split(parsed.RawQuery, "&") {
 			if pair == "" {
 				continue
@@ -280,14 +297,14 @@ func (p *OAuth1Provider) validateAuthorizeURL() error {
 			rawKey, _, _ := strings.Cut(pair, "=")
 			key, err := url.QueryUnescape(rawKey)
 			if err != nil {
-				return invalidURLErr("authorize_url", "authorize URL contains malformed query parameter")
+				return nil, invalidURLErr("authorize_url", "authorize URL contains malformed query parameter")
 			}
 			if strings.EqualFold(key, "oauth_token") || CheckNotReservedParam(key) != nil {
-				return invalidURLErr("authorize_url", "authorize URL query contains reserved or invalid parameter")
+				return nil, invalidURLErr("authorize_url", "authorize URL query contains reserved or invalid parameter")
 			}
 		}
 	}
-	return nil
+	return parsed, nil
 }
 
 // AuthorizationURL validates the configured AuthorizeURL (HTTPS-only by default,
@@ -296,14 +313,16 @@ func (p *OAuth1Provider) validateAuthorizeURL() error {
 //
 // PHP equivalent: League\OAuth1\Client\Server\Server::getAuthorizationUrl().
 func (p *OAuth1Provider) AuthorizationURL(oauthToken string) (string, error) {
-	if err := p.validateAuthorizeURL(); err != nil {
+	parsed, err := p.validateAuthorizeURL()
+	if err != nil {
 		return "", err
 	}
+	baseURL := parsed.String()
 	sep := "?"
-	if strings.ContainsRune(p.spec.AuthorizeURL, '?') {
+	if strings.ContainsRune(baseURL, '?') {
 		sep = "&"
 	}
-	return p.spec.AuthorizeURL + sep + encodeFormBody([][2]string{{"oauth_token", oauthToken}}), nil
+	return baseURL + sep + encodeFormBody([][2]string{{"oauth_token", oauthToken}}), nil
 }
 
 // RequestToken executes Step 1 of OAuth 1.0a: obtains a temporary request token
@@ -311,7 +330,7 @@ func (p *OAuth1Provider) AuthorizationURL(oauthToken string) (string, error) {
 //
 // PHP equivalent: Laravel\Socialite\One\AbstractProvider::redirect().
 func (p *OAuth1Provider) RequestToken(ctx context.Context) (OAuth1Authorization, error) {
-	if err := p.validateAuthorizeURL(); err != nil {
+	if _, err := p.validateAuthorizeURL(); err != nil {
 		return OAuth1Authorization{}, err
 	}
 	nonce, err := randomHex(16)

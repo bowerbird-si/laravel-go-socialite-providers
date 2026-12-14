@@ -209,9 +209,9 @@ func TestServiceProviderRegistersManagerAndCustomExtensions(t *testing.T) {
 		t.Fatalf("unexpected user: %s", user)
 	}
 
-	// Verify ConfigFrom redacts secrets and credentialed CallbackBaseURL in all format/log/JSON outputs.
+	// Verify ConfigFrom redacts secrets and credentialed CallbackBaseURL (including '@' inside password) in all format/log/JSON outputs.
 	cfgCopy := laravelsocialite.ConfigFrom(ctx)
-	cfgCopy.CallbackBaseURL = "https://u:callback-url-secret@wiki.example.test/base?token=callback-query-secret"
+	cfgCopy.CallbackBaseURL = "https://u:first@callback-url-secret@wiki.example.test/base?token=callback-query-secret"
 	jsonBytes, err := json.Marshal(cfgCopy)
 	if err != nil {
 		t.Fatalf("json.Marshal(Config): %v", err)
@@ -223,7 +223,7 @@ func TestServiceProviderRegistersManagerAndCustomExtensions(t *testing.T) {
 		cfgCopy.LogValue().String(),
 		string(jsonBytes),
 	} {
-		for _, forbidden := range []string{"corp-secret-value", "callback-url-secret", "callback-query-secret"} {
+		for _, forbidden := range []string{"corp-secret-value", "first", "callback-url-secret", "callback-query-secret"} {
 			if strings.Contains(out, forbidden) {
 				t.Fatalf("Config output leaked %q: %s", forbidden, out)
 			}

@@ -345,16 +345,26 @@ func newPackageHTTPTransport(connectTimeout time.Duration) *http.Transport {
 }
 
 var (
-	sharedDefaultTransportOnce sync.Once
-	sharedDefaultTransport     *HTTPTransport
+	sharedDefaultPoolOnce sync.Once
+	sharedDefaultPool     *http.Transport
 )
+
+func defaultHTTPPool() *http.Transport {
+	sharedDefaultPoolOnce.Do(func() {
+		sharedDefaultPool = newPackageHTTPTransport(DefaultConnectTimeout)
+	})
+	return sharedDefaultPool
+}
 
 func (t *HTTPTransport) roundTripper() http.RoundTripper {
 	if t == nil {
-		return defaultTransport().(*HTTPTransport).roundTripper()
+		return defaultHTTPPool()
 	}
 	if t.RoundTripper != nil {
 		return t.RoundTripper
+	}
+	if t.effectiveConnectTimeout() == DefaultConnectTimeout {
+		return defaultHTTPPool()
 	}
 	t.rtOnce.Do(func() {
 		t.cachedRT = newPackageHTTPTransport(t.effectiveConnectTimeout())
@@ -457,8 +467,5 @@ func encodeFormBody(pairs [][2]string) string {
 }
 
 func defaultTransport() Transport {
-	sharedDefaultTransportOnce.Do(func() {
-		sharedDefaultTransport = NewHTTPTransport()
-	})
-	return sharedDefaultTransport
+	return NewHTTPTransport()
 }

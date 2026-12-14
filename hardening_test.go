@@ -362,11 +362,14 @@ func TestBrowserAuthorizationURLsAndRedirectURIEnforceHTTPSAndLoopback(t *testin
 		t.Fatalf("creds: %v", err)
 	}
 
-	// Custom OAuth 2.0 AuthURL must be HTTPS (and no userinfo/fragment).
+	// Custom OAuth 2.0 AuthURL must be HTTPS (and no userinfo, fragment, semicolons, or surrounding whitespace).
 	for _, badAuth := range []string{
 		"http://idp.example.test/authorize",
 		"https://u:p@idp.example.test/authorize",
 		"https://idp.example.test/authorize#frag",
+		"https://idp.example.test/authorize?ok=1;redirect_uri=https://evil.example.test",
+		" https://idp.example.test/authorize",
+		"https://idp.example.test/authorize ",
 		"javascript:alert(1)",
 	} {
 		spec := sp.StandardOAuth2Spec("custom", badAuth, "https://idp.example.test/token", "https://idp.example.test/user")
@@ -376,7 +379,7 @@ func TestBrowserAuthorizationURLsAndRedirectURIEnforceHTTPSAndLoopback(t *testin
 		}
 	}
 
-	// OAuth 1.0a AuthorizeURL must be HTTPS (and no userinfo/fragment/oauth_token collision).
+	// OAuth 1.0a AuthorizeURL must be HTTPS (and no userinfo, fragment, semicolons, whitespace, or oauth_token collision).
 	noIO := sp.TransportFunc(func(context.Context, sp.HTTPRequest) (sp.HTTPResponse, error) {
 		t.Fatalf("unexpected network I/O for invalid OAuth1 authorize_url")
 		return sp.HTTPResponse{}, nil
@@ -387,6 +390,9 @@ func TestBrowserAuthorizationURLsAndRedirectURIEnforceHTTPSAndLoopback(t *testin
 		"https://api.twitter.com/oauth/authenticate#frag",
 		"https://api.twitter.com/oauth/authenticate?oauth_token=fixed",
 		"https://api.twitter.com/oauth/authenticate?oauth.token=fixed",
+		"https://api.twitter.com/oauth/authenticate?ok=1;oauth_token=fixed",
+		" https://api.twitter.com/oauth/authenticate",
+		"https://api.twitter.com/oauth/authenticate ",
 	} {
 		spec := sp.OAuth1Spec{
 			Name:            "custom1",
@@ -404,9 +410,16 @@ func TestBrowserAuthorizationURLsAndRedirectURIEnforceHTTPSAndLoopback(t *testin
 		}
 	}
 
-	// Non-loopback HTTP redirect_uri must be rejected; explicit loopback HTTP is allowed.
-	if _, err := sp.ValidateRedirectURI("http://app.example.test/callback"); !errors.Is(err, sp.ErrInvalidURL) {
-		t.Fatalf("expected ErrInvalidURL for non-loopback http redirect_uri, got %v", err)
+	// Non-loopback HTTP redirect_uri, non-allowlisted 127.0.0.2, and whitespace must be rejected.
+	for _, badRedirect := range []string{
+		"http://app.example.test/callback",
+		"http://127.0.0.2:8080/callback",
+		" https://app.example.test/callback",
+		"https://app.example.test/callback ",
+	} {
+		if _, err := sp.ValidateRedirectURI(badRedirect); !errors.Is(err, sp.ErrInvalidURL) {
+			t.Fatalf("expected ErrInvalidURL for redirect_uri %q, got %v", badRedirect, err)
+		}
 	}
 	for _, loopback := range []string{
 		"http://localhost:8080/callback",
@@ -440,7 +453,7 @@ func TestReservedParameterAliasesAndDeterministicPKCERequirement(t *testing.T) {
 		}
 	}
 
-	// Case-insensitive replacement of non-reserved field (SCOPE replaces scope without duplicating).
+	// Case-insensitive replacement of non-reserved field preserves canonical generated key spelling ("scope").
 	googleScope, err := google.WithParam("SCOPE", "email")
 	if err != nil {
 		t.Fatalf("WithParam(SCOPE): %v", err)
@@ -450,8 +463,8 @@ func TestReservedParameterAliasesAndDeterministicPKCERequirement(t *testing.T) {
 		t.Fatalf("AuthorizationURLWithState: %v", err)
 	}
 	parsed, _ := url.Parse(authURL)
-	if len(parsed.Query()["scope"]) != 0 || len(parsed.Query()["SCOPE"]) != 1 {
-		t.Fatalf("expected case-insensitive replacement without duplication, got query %v", parsed.Query())
+	if parsed.Query().Get("scope") != "email" || len(parsed.Query()["scope"]) != 1 || len(parsed.Query()["SCOPE"]) != 0 {
+		t.Fatalf("expected canonical scope=email without SCOPE duplication, got query %v", parsed.Query())
 	}
 
 	// AuthorizationURLWithState requires non-empty PKCE verifier when PKCE is enabled.

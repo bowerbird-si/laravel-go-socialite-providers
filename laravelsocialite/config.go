@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -96,7 +97,9 @@ func (c Config) BuildManager() (*sp.Manager, error) {
 }
 
 // BuildManagerForEnv validates transport security policy for env (rejecting insecure
-// HTTP or marked test transports outside config.Testing) and builds a Manager.
+// HTTP transports and transports reporting IsSocialiteTestFake() outside config.Testing)
+// and builds a Manager. Callers supplying a custom Transport or RoundTripper override
+// remain responsible for enforcing HTTPS and TLS verification.
 func (c Config) BuildManagerForEnv(env config.Environment) (*sp.Manager, error) {
 	if err := validateTransportForEnv(c.Transport, env); err != nil {
 		return nil, err
@@ -125,27 +128,17 @@ func redactDiagURL(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	parsed, err := sp.ValidateRedirectURI(raw)
-	if err == nil {
-		return parsed.Scheme + "://" + parsed.Host + parsed.Path
-	}
-	// Even for unvalidated or credentialed URLs, never echo userinfo, query, or fragment.
-	withoutFrag, _, _ := strings.Cut(strings.TrimSpace(raw), "#")
-	withoutQuery, _, _ := strings.Cut(withoutFrag, "?")
-	scheme, rest, ok := strings.Cut(withoutQuery, "://")
-	if !ok || scheme == "" {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.Opaque != "" {
 		return redactedMarker
 	}
-	if at := strings.IndexByte(rest, '@'); at >= 0 {
-		slash := strings.IndexByte(rest, '/')
-		if slash < 0 || at < slash {
-			rest = rest[at+1:]
-		}
+	clean := url.URL{
+		Scheme:  strings.ToLower(parsed.Scheme),
+		Host:    parsed.Host,
+		Path:    parsed.Path,
+		RawPath: parsed.RawPath,
 	}
-	if rest == "" {
-		return redactedMarker
-	}
-	return strings.ToLower(scheme) + "://" + rest
+	return clean.String()
 }
 
 // String returns a redacted representation listing only driver and extension names

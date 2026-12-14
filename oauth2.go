@@ -221,10 +221,7 @@ func (p *OAuth2Provider) clone() *OAuth2Provider {
 }
 
 // String returns a redacted representation of p with endpoint userinfo/query stripped.
-func (p *OAuth2Provider) String() string {
-	if p == nil {
-		return "OAuth2Provider{<nil>}"
-	}
+func (p OAuth2Provider) String() string {
 	return fmt.Sprintf("OAuth2Provider{Name:%q, Credentials:%s, AuthURL:%q, TokenURL:%q, UserURL:%q, Scopes:%v, UsePKCE:%t, Stateless:%t}",
 		p.spec.Name, p.credentials.String(),
 		redactURLForDiag(p.spec.AuthURL), redactURLForDiag(p.spec.TokenURL), redactURLForDiag(p.spec.UserURL),
@@ -232,16 +229,13 @@ func (p *OAuth2Provider) String() string {
 }
 
 // GoString returns a redacted representation of p.
-func (p *OAuth2Provider) GoString() string { return p.String() }
+func (p OAuth2Provider) GoString() string { return p.String() }
 
 // Format writes the redacted representation for every format verb.
-func (p *OAuth2Provider) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, p.String()) }
+func (p OAuth2Provider) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, p.String()) }
 
 // LogValue returns a redacted slog representation of p.
-func (p *OAuth2Provider) LogValue() slog.Value {
-	if p == nil {
-		return slog.StringValue("OAuth2Provider{<nil>}")
-	}
+func (p OAuth2Provider) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("name", p.spec.Name),
 		slog.Any("credentials", p.credentials),
@@ -252,6 +246,29 @@ func (p *OAuth2Provider) LogValue() slog.Value {
 		slog.Bool("use_pkce", p.usePKCE),
 		slog.Bool("stateless", p.stateless),
 	)
+}
+
+// MarshalJSON encodes only redacted provider metadata.
+func (p OAuth2Provider) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Name        string              `json:"name"`
+		Credentials ProviderCredentials `json:"credentials"`
+		AuthURL     string              `json:"auth_url"`
+		TokenURL    string              `json:"token_url"`
+		UserURL     string              `json:"user_url"`
+		Scopes      []string            `json:"scopes,omitempty"`
+		UsePKCE     bool                `json:"use_pkce"`
+		Stateless   bool                `json:"stateless"`
+	}{
+		Name:        p.spec.Name,
+		Credentials: p.credentials,
+		AuthURL:     redactURLForDiag(p.spec.AuthURL),
+		TokenURL:    redactURLForDiag(p.spec.TokenURL),
+		UserURL:     redactURLForDiag(p.spec.UserURL),
+		Scopes:      p.scopes,
+		UsePKCE:     p.usePKCE,
+		Stateless:   p.stateless,
+	})
 }
 
 // WithTransport returns a clone using transport (PHP: setHttpClient()).
@@ -465,6 +482,9 @@ func (p *OAuth2Provider) buildAuthURL(state, pkceVerifier string) (string, error
 
 	existingKeys := make(map[string]struct{})
 	if parsedAuth.RawQuery != "" {
+		if strings.ContainsRune(parsedAuth.RawQuery, ';') {
+			return "", invalidURLErr("auth_url", "authorization URL query must not contain unescaped semicolons")
+		}
 		for _, pair := range strings.Split(parsedAuth.RawQuery, "&") {
 			if pair == "" {
 				continue
@@ -491,12 +511,13 @@ func (p *OAuth2Provider) buildAuthURL(state, pkceVerifier string) (string, error
 		}
 	}
 
+	baseURL := parsedAuth.String()
 	query := encodeFormBody(fields)
 	sep := "?"
-	if strings.ContainsRune(p.spec.AuthURL, '?') {
+	if strings.ContainsRune(baseURL, '?') {
 		sep = "&"
 	}
-	return p.spec.AuthURL + sep + query, nil
+	return baseURL + sep + query, nil
 }
 
 // ExchangeCode verifies CSRF state (unless Stateless), validates PKCE (when enabled),
@@ -817,7 +838,6 @@ func mapChecked(mapper UserMapper, raw map[string]any) (MappedProfile, error) {
 func setField(fields *[][2]string, key, value string) {
 	for i := range *fields {
 		if strings.EqualFold((*fields)[i][0], key) {
-			(*fields)[i][0] = key
 			(*fields)[i][1] = value
 			return
 		}

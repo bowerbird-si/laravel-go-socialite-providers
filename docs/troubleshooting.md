@@ -50,7 +50,7 @@ Match categories with `errors.Is` and inspect structured details with `errors.As
 ### `user.EmailVerified` is `nil`
 
 - **Cause:** `SocialUser.EmailVerified` is populated only from explicit provider claims (`google`, `okta`, `slack-openid`, `discord`).
-- **Fix:** Key accounts on `(driver, user.ID)` and auto-link by email only when `user.EmailVerified != nil && *user.EmailVerified`.
+- **Fix:** Key accounts on `(driver, trusted issuer/instance, user.ID)` rather than on email or `(driver, user.ID)` alone. Even when `user.EmailVerified != nil && *user.EmailVerified`, only auto-link by email when the provider is authoritative for that mailbox domain, or require proof of the existing local account or fresh mailbox ownership verification. See [Security](security.md).
 
 ### `UserFromToken` returns `ErrHTTPStatus` on a JWT ID token
 

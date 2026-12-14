@@ -80,6 +80,9 @@ func ValidateBaseURL(raw, field string, allowHTTP bool) (*url.URL, error) {
 	if trimmed == "" {
 		return nil, invalidURLErr(field, "URL must not be empty")
 	}
+	if trimmed != raw {
+		return nil, invalidURLErr(field, "URL must not have leading or trailing whitespace")
+	}
 	if strings.ContainsRune(trimmed, '\\') {
 		return nil, invalidURLErr(field, "URL must not contain backslashes")
 	}
@@ -146,6 +149,9 @@ func ValidateRequestURL(raw, field string, allowHTTP bool) (*url.URL, error) {
 	if trimmed == "" {
 		return nil, invalidURLErr(field, "URL must not be empty")
 	}
+	if trimmed != raw {
+		return nil, invalidURLErr(field, "URL must not have leading or trailing whitespace")
+	}
 	if strings.ContainsRune(trimmed, '\\') {
 		return nil, invalidURLErr(field, "URL must not contain backslashes")
 	}
@@ -185,18 +191,14 @@ func ValidateRequestURL(raw, field string, allowHTTP bool) (*url.URL, error) {
 }
 
 func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
 }
 
 // ValidateRedirectURI validates an OAuth callback redirect URI.
 //
 // Enforces https:// by default; http:// is permitted only for explicit loopback
 // hosts (localhost, 127.0.0.1, or ::1) per RFC 9700 / RFC 8252. Rejects control
-// characters, backslashes, embedded userinfo, and fragments.
+// characters, surrounding whitespace, backslashes, embedded userinfo, and fragments.
 func ValidateRedirectURI(raw string) (*url.URL, error) {
 	if hasASCIIControl(raw) {
 		return nil, invalidURLErr("redirect_uri", "redirect_uri must not contain control characters")
@@ -204,6 +206,9 @@ func ValidateRedirectURI(raw string) (*url.URL, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, invalidURLErr("redirect_uri", "redirect_uri must not be empty")
+	}
+	if trimmed != raw {
+		return nil, invalidURLErr("redirect_uri", "redirect_uri must not have leading or trailing whitespace")
 	}
 	if strings.ContainsRune(trimmed, '\\') {
 		return nil, invalidURLErr("redirect_uri", "redirect_uri must not contain backslashes")

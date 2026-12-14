@@ -496,20 +496,29 @@ func TestConformanceConfigAndHelpers(t *testing.T) {
 				}
 				_, _ = provider.ExchangeCode(context.Background(), strField(c, "code", ""), "s", "s", strField(c, "pkce_verifier", ""))
 
+				expectedRaw := mapField(expected, "fields")
+				expectedOrder := []string{"grant_type", "client_id", "client_secret", "code", "redirect_uri", "code_verifier", "access_type", "prompt"}
+				if len(captured) != len(expectedRaw) {
+					t.Fatalf("token field count = %d, want %d (%v)", len(captured), len(expectedRaw), captured)
+				}
 				actual := make(map[string]string, len(captured))
+				gotKeys := make([]string, 0, len(captured))
 				for _, kv := range captured {
 					if _, dup := actual[kv[0]]; dup {
 						t.Fatalf("duplicate token form field %q", kv[0])
 					}
 					actual[kv[0]] = kv[1]
+					gotKeys = append(gotKeys, kv[0])
 				}
-				expectedRaw := mapField(expected, "fields")
 				want := make(map[string]string, len(expectedRaw))
 				for k, v := range expectedRaw {
 					want[k] = v.(string)
 				}
 				if !reflect.DeepEqual(actual, want) {
 					t.Fatalf("token fields = %v, want %v", actual, want)
+				}
+				if len(gotKeys) == len(expectedOrder) && !slices.Equal(gotKeys, expectedOrder) {
+					t.Fatalf("token field order = %v, want %v", gotKeys, expectedOrder)
 				}
 
 			default:
