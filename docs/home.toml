@@ -2,7 +2,7 @@
 # docs/index.md. Keep the claims in step with the README; every example here is checked against it.
 
 tagline = "Pure-Go OAuth 2.0 and OAuth 1.0a social login manager with 11 built-in drivers and a Laravel for Go adapter."
-lead = "Go port of socialiteproviders/manager v4.10.0 and laravel/socialite v5.33.0 verified against 50 PHP 8.4 fixtures. Built with zero third-party dependencies in the core package, CSPRNG CSRF state, default PKCE S256, RFC 5849 HMAC-SHA1 signing, hardened HTTPS transport, secret redaction, and a Laravel for Go v0.3.0 adapter."
+lead = "Go port of socialiteproviders/manager v4.10.0 and laravel/socialite v5.33.0 verified against 50 PHP 8.4 fixtures. Built with zero third-party dependencies in the core package, CSPRNG CSRF state, default PKCE S256, RFC 5849 HMAC-SHA1 signing, hardened HTTPS transport, secret redaction, and a Laravel for Go v0.4.0 adapter."
 install = "go get github.com/bowerbird-si/laravel-go-socialite-providers"
 
 [[feature]]
@@ -26,7 +26,7 @@ title = "Secret redaction and safe errors"
 text = "Redacts tokens, client secrets, state, verifiers, and raw provider values across fmt, log/slog, and JSON, and omits URLs and upstream HTTP bodies from errors."
 
 [[feature]]
-title = "Laravel for Go v0.3.0 adapter"
+title = "Laravel for Go v0.4.0 adapter"
 text = "Register laravelsocialite.New() to load driver env variables, ignore PHP false sentinels, extend custom drivers, and block test transports outside APP_ENV=testing."
 
 [[example]]

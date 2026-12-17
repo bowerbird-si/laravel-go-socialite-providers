@@ -165,14 +165,14 @@ See [Migrating from PHP](docs/migrating-from-php.md) for side-by-side examples.
 
 See the [guide](docs/index.md), including [Getting started](docs/getting-started.md), [Built-in drivers](docs/drivers.md), the [Cookbook](docs/cookbook.md), [Migrating from PHP](docs/migrating-from-php.md), [Security](docs/security.md), and [Troubleshooting](docs/troubleshooting.md).
 
-The root `socialiteproviders` package uses only the Go standard library (zero third-party dependencies). The `laravelsocialite` subpackage integrates with `go.laravel.com v0.3.0`.
+The root `socialiteproviders` package uses only the Go standard library (zero third-party dependencies). The `laravelsocialite` subpackage integrates with `go.laravel.com v0.4.0`.
 
 ## Compatibility
 
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-socialite-providers` | `go.laravel.com` v0.3.0 | v0.3.0 | v0.3.0 | 1.27 |
+| `github.com/bowerbird-si/laravel-go-socialite-providers` | `go.laravel.com` v0.4.0 | v0.4.0 | v0.4.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->

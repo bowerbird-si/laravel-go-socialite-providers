@@ -5,7 +5,7 @@ Install `laravel-go-socialite-providers`, configure driver environment variables
 ## Prerequisites
 
 - Go 1.27 or newer
-- For Laravel for Go integration: `go.laravel.com v0.3.0` (the root `socialiteproviders` package has zero external dependencies)
+- For Laravel for Go integration: `go.laravel.com v0.4.0` (the root `socialiteproviders` package has zero external dependencies)
 
 ## Install
 
